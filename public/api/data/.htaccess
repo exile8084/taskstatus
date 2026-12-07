@@ -1,0 +1,2 @@
+# DB 파일(taskstatus.sqlite 등)이 웹으로 다운로드되지 않도록 전체 접근 차단 (Apache 2.4)
+Require all denied
