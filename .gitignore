@@ -23,3 +23,10 @@ dist/
 .env.*.local
 secret.php
 webhook.php
+
+# SQLite database files (public/api/data/.htaccess stays tracked)
+public/api/data/*.sqlite
+*.sqlite
+*.sqlite-journal
+*.sqlite-wal
+*.sqlite-shm
