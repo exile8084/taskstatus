@@ -1,0 +1,138 @@
+// 통합 테스트용 dev-server 기동 헬퍼.
+// 임시 폴더의 DB(TASKSTATUS_DB)와 임의 포트(PORT=0)로 띄우고, 종료 시 프로세스와 임시 폴더를 정리한다.
+
+import { spawn } from 'node:child_process';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+export const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..');
+export const COOKIE_NAME = 'taskstatus_session';
+
+const START_TIMEOUT_MS = 10000;
+const LISTEN_RE = /listening on http:\/\/127\.0\.0\.1:(\d+)/;
+
+function spawnServer(dbPath) {
+  const child = spawn(process.execPath, [path.join(ROOT, 'dev-server.mjs')], {
+    cwd: ROOT,
+    env: { ...process.env, TASKSTATUS_DB: dbPath, PORT: '0' },
+    stdio: ['ignore', 'pipe', 'pipe'],
+  });
+  let stdout = '';
+  let stderr = '';
+  child.stderr.on('data', (d) => {
+    stderr += d;
+  });
+  const ready = new Promise((resolve, reject) => {
+    const timer = setTimeout(() => {
+      child.kill();
+      reject(new Error(`dev-server 기동 타임아웃\n${stdout}\n${stderr}`));
+    }, START_TIMEOUT_MS);
+    child.stdout.on('data', (d) => {
+      stdout += d;
+      const m = stdout.match(LISTEN_RE);
+      if (m) {
+        clearTimeout(timer);
+        resolve(Number(m[1]));
+      }
+    });
+    child.once('exit', (code) => {
+      clearTimeout(timer);
+      reject(new Error(`dev-server 조기 종료(code ${code})\n${stderr}`));
+    });
+  });
+  return { child, ready, stderr: () => stderr };
+}
+
+function killAndWait(child) {
+  if (child.exitCode !== null || child.signalCode !== null) return Promise.resolve();
+  return new Promise((resolve) => {
+    child.once('exit', () => resolve());
+    child.kill();
+  });
+}
+
+/** set-cookie 헤더에서 세션 쿠키 한 줄을 찾는다. */
+export function sessionSetCookie(headers) {
+  return headers.getSetCookie().find((c) => c.startsWith(`${COOKIE_NAME}=`)) ?? null;
+}
+
+export async function startServer() {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'taskstatus-test-'));
+  const dbPath = path.join(dir, 'nested', 'test.sqlite');
+  let proc = spawnServer(dbPath);
+  let base;
+  try {
+    base = `http://127.0.0.1:${await proc.ready}`;
+  } catch (e) {
+    fs.rmSync(dir, { recursive: true, force: true });
+    throw e;
+  }
+
+  /**
+   * @param {string|null} action
+   * @param {{method?: string, body?: unknown, raw?: string|Uint8Array, cookie?: string, headers?: object, path?: string}} [o]
+   *   body 가 있으면 JSON POST, raw 는 본문을 그대로 전송한다.
+   */
+  async function request(action, o = {}) {
+    const hasBody = o.body !== undefined || o.raw !== undefined;
+    const method = o.method ?? (hasBody ? 'POST' : 'GET');
+    const headers = {};
+    if (method === 'POST') headers['Content-Type'] = 'application/json';
+    if (o.cookie) headers.Cookie = o.cookie;
+    Object.assign(headers, o.headers);
+    const url = base + (o.path ?? '/api/index.php') + (action === null ? '' : `?action=${action}`);
+    const body = o.raw !== undefined ? o.raw : o.body !== undefined ? JSON.stringify(o.body) : undefined;
+    const res = await fetch(url, { method, headers, body });
+    const text = await res.text();
+    let json = null;
+    try {
+      json = JSON.parse(text);
+    } catch {
+      json = null;
+    }
+    return { status: res.status, headers: res.headers, text, json };
+  }
+
+  async function login(userId, pin) {
+    const res = await request('login', { body: { user_id: userId, pin } });
+    if (res.status !== 200) throw new Error(`로그인 실패: ${res.status} ${res.text}`);
+    const setCookie = sessionSetCookie(res.headers);
+    return { cookie: setCookie.split(';')[0], setCookie, user: res.json.user };
+  }
+
+  async function userIdByName(name) {
+    const res = await request('login_users');
+    return res.json.users.find((u) => u.name === name)?.id;
+  }
+
+  async function loginAdmin() {
+    return login(await userIdByName('관리자'), '0000');
+  }
+
+  async function restart() {
+    await killAndWait(proc.child);
+    proc = spawnServer(dbPath);
+    base = `http://127.0.0.1:${await proc.ready}`;
+  }
+
+  async function stop() {
+    await killAndWait(proc.child);
+    fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+  }
+
+  return {
+    request,
+    login,
+    loginAdmin,
+    userIdByName,
+    restart,
+    stop,
+    dbPath,
+    stderr: () => proc.stderr(),
+    get base() {
+      return base;
+    },
+  };
+}

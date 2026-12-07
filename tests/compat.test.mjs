@@ -1,0 +1,192 @@
+// PHP 7.4 호환성·계약 동기화 점검 (02_TASKS 5.4-3). PHP 실행이 필요한 항목은 php 가 없으면 skip 한다.
+
+import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import path from 'node:path';
+import { describe, test } from 'node:test';
+import { ACTIONS, ERRORS, VECTOR } from './helpers/contract.mjs';
+import { ROOT } from './helpers/server.mjs';
+
+const read = (file) => fs.readFileSync(path.join(ROOT, file), 'utf8').replace(/\r\n/g, '\n');
+const PHP_FILE = 'public/api/index.php';
+const php = read(PHP_FILE);
+const node = read('dev-server.mjs');
+
+const phpProbe = spawnSync('php', ['-v'], { encoding: 'utf8' });
+const phpSkip = phpProbe.status === 0 ? false : 'php 실행 파일을 찾을 수 없어 건너뜀 (NAS 또는 PHP 설치 환경에서 확인 필요)';
+
+/** 주석·문자열·heredoc 을 제거해 코드 토큰만 남긴다. */
+function stripPhp(source) {
+  const re = /<<<'?(\w+)'?\n[\s\S]*?\n\s*\1\b|\/\*[\s\S]*?\*\/|\/\/[^\n]*|#(?!\[)[^\n]*|'(?:\\[\s\S]|[^'\\])*'|"(?:\\[\s\S]|[^"\\])*"/g;
+  return source.replace(re, (m) => (m.startsWith("'") || m.startsWith('"') || m.startsWith('<<<') ? "''" : ' '));
+}
+
+const FORBIDDEN = {
+  'str_contains/str_starts_with/str_ends_with': /\bstr_(contains|starts_with|ends_with)\s*\(/i,
+  'match 표현식': /(?<![\w$>:])match\s*\(/i,
+  'nullsafe 연산자': /\?->/,
+  '속성 #[': /#\[/,
+  'enum 선언': /(?<![\w$>:])enum\s+[A-Za-z_]/i,
+  readonly: /(?<![\w$>:])readonly\b/i,
+  array_is_list: /\barray_is_list\s*\(/i,
+  get_debug_type: /\bget_debug_type\s*\(/i,
+  'PHP 8 함수(get_resource_id/fdiv/preg_last_error_msg)': /\b(get_resource_id|fdiv|preg_last_error_msg)\s*\(/i,
+  'named arguments': /[(,]\s*[A-Za-z_]\w*\s*:(?!:)/,
+  'mixed 타입': /(?<![\w$>])mixed\b/i,
+  'union 타입(매개변수)': /\bfunction\b[^(]*\([^)]*[A-Za-z_\\]\w*\s*\|\s*[A-Za-z_\\]\w*\s+&?\$/,
+  'union 타입(반환)': /\)\s*:\s*\??[A-Za-z_\\]\w*\s*\|/,
+  '생성자 프로퍼티 승격': /__construct\s*\([^)]*\b(public|private|protected)\b/i,
+  '변수 없는 catch': /\bcatch\s*\(\s*[\\\w|\s]*[\\\w]\s*\)/,
+  'throw 표현식': /(\?\?|\?:|=>)\s*throw\b/,
+  '매개변수·use 목록 후행 콤마': /\b(function\b[^(){};]*|use\s*)\([^(){};]*,\s*\)/,
+};
+
+describe('PIN 해시 호환', () => {
+  test('3.1 테스트 벡터를 Node crypto 로 재현', () => {
+    const salt = Buffer.from(VECTOR.salt, 'ascii');
+    assert.equal(salt.length, 16);
+    const dk = crypto.pbkdf2Sync(VECTOR.pin, salt, VECTOR.iterations, 32, 'sha256');
+    assert.equal(`pbkdf2_sha256$${VECTOR.iterations}$${salt.toString('base64')}$${dk.toString('base64')}`, VECTOR.expected);
+  });
+
+  test('php -r 로 동일 벡터 재현', { skip: phpSkip }, () => {
+    const code = `echo 'pbkdf2_sha256$60000$' . base64_encode('${VECTOR.salt}') . '$' . base64_encode(hash_pbkdf2('sha256', '${VECTOR.pin}', '${VECTOR.salt}', 60000, 32, true));`;
+    const result = spawnSync('php', ['-r', code], { encoding: 'utf8' });
+    assert.equal(result.status, 0, result.stderr);
+    assert.equal(result.stdout, VECTOR.expected);
+  });
+
+  test('index.php 해시 호출 인자(바이트 길이·raw)와 상수 시간 비교', () => {
+    assert.match(php, /hash_pbkdf2\('sha256', \$pin, \$salt, TS_PBKDF2_ITERATIONS, 32, true\)/);
+    assert.match(php, /define\('TS_PBKDF2_ITERATIONS', 60000\)/);
+    assert.match(php, /random_bytes\(16\)/);
+    assert.match(php, /bin2hex\(random_bytes\(32\)\)/);
+    assert.match(php, /hash_equals\(/);
+  });
+});
+
+describe('PHP 7.4 문법', () => {
+  test('php -l', { skip: phpSkip }, () => {
+    const result = spawnSync('php', ['-l', path.join(ROOT, PHP_FILE)], { encoding: 'utf8' });
+    assert.equal(result.status, 0, result.stdout + result.stderr);
+  });
+
+  test('점검 정규식이 금지 문법을 실제로 잡는다', () => {
+    const samples = [
+      'str_contains($a, $b);',
+      '$x = match ($a) {};',
+      '$a?->b;',
+      '#[Attr]\n',
+      'enum A {}',
+      'public readonly $a;',
+      'array_is_list($a);',
+      'get_debug_type($a);',
+      'fdiv(1, 0);',
+      'foo(name: 1);',
+      'function f(mixed $a) {}',
+      'function f(int|string $a) {}',
+      'function f($a): int|false {}',
+      'function __construct(private $a) {}',
+      'try {} catch (Exception) {}',
+      '$a ?? throw new E();',
+      'function f($a,) {}',
+    ];
+    for (const sample of samples) {
+      assert.ok(Object.values(FORBIDDEN).some((re) => re.test(stripPhp(sample))), `미검출: ${sample}`);
+    }
+  });
+
+  const code = stripPhp(php);
+  for (const [name, re] of Object.entries(FORBIDDEN)) {
+    test(`index.php 에 없음: ${name}`, () => {
+      assert.equal(code.match(re)?.[0], undefined);
+    });
+  }
+
+  test('파일 시작은 <?php (BOM·선행 출력 없음)', () => {
+    assert.ok(fs.readFileSync(path.join(ROOT, PHP_FILE)).subarray(0, 5).equals(Buffer.from('<?php')));
+  });
+});
+
+/** { name => [status, message] } */
+function errorTable(source, re) {
+  return Object.fromEntries([...source.matchAll(re)].map((m) => [m[1], [Number(m[2]), m[3]]]));
+}
+
+/** 소스의 action 정의를 [메서드, 권한] 표기로 정규화한다. */
+function normalizeAction(method, auth, perm) {
+  if (auth === 'public') return [method, 'public'];
+  if (!perm) return [method, 'login'];
+  return [method, perm === 'is_admin' ? 'admin' : perm];
+}
+
+describe('dev-server.mjs ↔ index.php ↔ 계약 동기화', () => {
+  test('action 18개의 이름·메서드·권한', () => {
+    const nodeActions = Object.fromEntries(
+      [...node.matchAll(/'(\w+)': \{ method: '(\w+)', auth: '(\w+)'(?:, perm: '(\w+)')?, handler:/g)].map((m) => [
+        m[1],
+        normalizeAction(m[2], m[3], m[4]),
+      ]),
+    );
+    const phpActions = Object.fromEntries(
+      [...php.matchAll(/'(\w+)' => array\('method' => '(\w+)', 'auth' => '(\w+)', 'perm' => (?:'(\w+)'|null), 'handler' => '(\w+)'\)/g)].map(
+        (m) => {
+          assert.equal(m[5], `ts_action_${m[1]}`);
+          assert.ok(php.includes(`function ${m[5]}($body, $ctx)`), `${m[5]} 함수 없음`);
+          return [m[1], normalizeAction(m[2], m[3], m[4])];
+        },
+      ),
+    );
+    assert.deepEqual(nodeActions, ACTIONS);
+    assert.deepEqual(phpActions, ACTIONS);
+  });
+
+  test('오류 code·HTTP 상태·message', () => {
+    assert.deepEqual(errorTable(node, /'(\w+)': \[(\d{3}), '([^']+)'\]/g), ERRORS);
+    assert.deepEqual(errorTable(php, /'(\w+)' => array\((\d{3}), '([^']+)'\)/g), ERRORS);
+  });
+
+  test('오류를 던지는 위치의 code·field 조합이 같다', () => {
+    const collect = (re) => [...new Set([...re].map((m) => `${m[1]}:${m[2] ?? ''}`))].sort();
+    const nodeFails = collect(node.matchAll(/\bfail\('(\w+)'(?:, '(\w+)')?/g));
+    const phpFails = collect(php.matchAll(/\bts_fail\('(\w+)'(?:, (?:'(\w+)'|null))?/g));
+    assert.deepEqual(phpFails, nodeFails);
+  });
+
+  test('DDL 문자열 동일', () => {
+    const nodeSql = node.match(/const SCHEMA_SQL = `\n([\s\S]*?)`;/)[1].trim();
+    const phpSql = php.match(/<<<'SQL'\n([\s\S]*?)\nSQL\n/)[1].trim();
+    assert.equal(phpSql, nodeSql);
+    assert.equal((nodeSql.match(/CREATE TABLE IF NOT EXISTS/g) ?? []).length, 5);
+  });
+
+  test('SQL 쿼리 문자열 집합 동일(트랜잭션·정리 구문 누락 점검)', () => {
+    const queries = (source) => {
+      const body = source.replace(/CREATE TABLE[\s\S]*?idx_team_members_user ON team_members\(user_id\);/, '');
+      const found = [...body.matchAll(/(['"`])((?:SELECT|INSERT|UPDATE|DELETE|BEGIN|COMMIT|ROLLBACK|PRAGMA)\b(?:(?!\1)[\s\S])*)\1/g)];
+      return [...new Set(found.map((m) => m[2].replace(/\s+/g, ' ').replace(/;$/, '').trim()))].sort();
+    };
+    assert.deepEqual(queries(php), queries(node));
+  });
+
+  test('쓰기 action 은 트랜잭션 헬퍼 사용', () => {
+    const writes = Object.entries(ACTIONS)
+      .filter(([, [method]]) => method === 'POST')
+      .map(([name]) => name);
+    for (const name of writes) {
+      const body = php.match(new RegExp(`function ts_action_${name}\\(\\$body, \\$ctx\\)\\n\\{([\\s\\S]*?)\\n\\}\\n`))[1];
+      assert.match(body, /\bts_tx\(/, `index.php ${name}`);
+      const camel = name.replace(/(^|_)(\w)/g, (_, __, ch) => ch.toUpperCase());
+      const nodeBody = node.match(new RegExp(`function action${camel}\\([^)]*\\) \\{([\\s\\S]*?)\\n\\}\\n`))[1];
+      assert.match(nodeBody, /\btx\(/, `dev-server ${name}`);
+    }
+    assert.match(php, /\$pdo->exec\('BEGIN IMMEDIATE'\)/);
+    assert.doesNotMatch(stripPhp(php), /->beginTransaction\(/);
+  });
+
+  test('data/.htaccess 가 DB 웹 접근을 차단', () => {
+    assert.match(read('public/api/data/.htaccess'), /^\s*Require all denied\s*$/m);
+  });
+});
