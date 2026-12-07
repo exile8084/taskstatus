@@ -1,0 +1,18 @@
+@import "tailwindcss";
+
+html,
+body {
+  min-width: 0;
+}
+
+body {
+  margin: 0;
+  background: var(--color-slate-100);
+  color: var(--color-slate-900);
+  word-break: keep-all;
+  overflow-wrap: anywhere;
+}
+
+button:not(:disabled) {
+  cursor: pointer;
+}
