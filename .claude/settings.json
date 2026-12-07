@@ -1,0 +1,41 @@
+{
+    "permissions": {
+        "allow": [
+            "Read",
+            "Edit",
+            "Write",
+            "MultiEdit",
+            "Glob",
+            "Grep",
+            "Task",
+            "Agent",
+            "Bash(npm *)",
+            "Bash(npx *)",
+            "Bash(node *)",
+            "Bash(php -l *)",
+            "Bash(git status*)",
+            "Bash(git diff*)",
+            "Bash(git log*)",
+            "Bash(git show*)"
+        ],
+        "deny": [
+            "Bash(git push*)",
+            "Bash(git clean*)",
+            "Bash(git reset --hard*)",
+            "Bash(rm -rf *)"
+        ]
+    },
+    "hooks": {
+        "PreToolUse": [
+            {
+                "matcher": "Edit|Write|MultiEdit|Bash|NotebookEdit|Task|Agent",
+                "hooks": [
+                    {
+                        "type": "command",
+                        "command": "node .team/hooks/check-reject-limit.cjs"
+                    }
+                ]
+            }
+        ]
+    }
+}

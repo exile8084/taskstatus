@@ -1,0 +1,25 @@
+# Build & dependencies
+node_modules/
+dist/
+
+# Team workflow runtime artifacts (keep hooks/ and run-heavy.cjs)
+.team/01_PLAN.md
+.team/02_ASSESSMENT.md
+.team/02_TASKS.md
+.team/03_REVIEW.md
+.team/reports/
+.team/logs/
+.team/archive/
+.team/prompt.md
+.team/prompts/
+.team/commit-msg.txt
+.team/commit-files.txt
+.team/heavy-teams.txt
+
+# Auto-improve runtime lock/data & local secrets
+.dev-data/
+.env
+.env.local
+.env.*.local
+secret.php
+webhook.php
