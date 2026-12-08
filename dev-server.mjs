@@ -826,6 +826,17 @@ function loadSession(req) {
   return { tokenHash, userRow, userId: Number(userRow.id) };
 }
 
+// 헤더나 서버 토큰이 비어 있으면 비교 없이 불일치. 비교는 SHA-256 다이제스트의 timingSafeEqual
+function webhookTokenMatches(req) {
+  const given = req.headers['x-webhook-token'];
+  if (typeof given !== 'string' || given === '') return false;
+  const expected = envValue('AUTO_IMPROVE_WEBHOOK_TOKEN');
+  if (expected === '') return false;
+  // Node 는 헤더를 latin1 로 해석하므로 원본 바이트로 되돌려 비교 (PHP hash_equals 와 같은 바이트 비교)
+  const digest = (buf) => crypto.createHash('sha256').update(buf).digest();
+  return crypto.timingSafeEqual(digest(Buffer.from(given, 'latin1')), digest(Buffer.from(expected, 'utf8')));
+}
+
 function setSessionCookie(res, token) {
   res.setHeader('Set-Cookie', `${SESSION_COOKIE}=${token}; Path=/; Max-Age=${SESSION_TTL_SECONDS}; HttpOnly; SameSite=Lax`);
 }
@@ -1648,6 +1659,10 @@ const ACTIONS = {
   'feedback_update_status': { method: 'POST', auth: 'login', perm: 'is_admin', handler: actionFeedbackUpdateStatus },
 };
 
+// X-Webhook-Token 이 일치하면 세션 없이 관리자 권한으로 통과하는 action (index.php와 동일).
+// 토큰 경로의 ctx 에는 사용자 정보가 없으므로 이 목록의 핸들러는 ctx.userRow·ctx.userId 를 쓰면 안 된다.
+const WEBHOOK_TOKEN_ACTIONS = ['feedbacks', 'feedback_update_status'];
+
 // ---------------------------------------------------------------------------
 // HTTP
 // ---------------------------------------------------------------------------
@@ -1724,9 +1739,14 @@ async function handleRequest(req, res) {
   // ④ 인증 ⑤ 권한
   let ctx = null;
   if (def.auth !== 'public') {
-    ctx = loadSession(req);
-    if (!ctx) fail('unauthorized');
-    if (def.perm && Number(ctx.userRow[def.perm]) !== 1) fail('forbidden');
+    if (WEBHOOK_TOKEN_ACTIONS.includes(actionName) && webhookTokenMatches(req)) {
+      ctx = { tokenHash: null, userRow: null, userId: null, viaWebhookToken: true };
+    } else {
+      // 토큰 불일치·누락은 기존 세션 쿠키 인증으로 폴백
+      ctx = loadSession(req);
+      if (!ctx) fail('unauthorized');
+      if (def.perm && Number(ctx.userRow[def.perm]) !== 1) fail('forbidden');
+    }
     ctx.query = url.searchParams; // GET 쿼리 파라미터 (requireQueryId)
   }
   // ⑥~⑧ 필드 검증·참조·충돌은 핸들러 내부

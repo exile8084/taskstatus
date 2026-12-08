@@ -1075,12 +1075,17 @@ function ts_generate_feedback_title($content)
     return ts_normalize_generated_title($data['candidates'][0]['content']['parts'][0]['text']);
 }
 
+// 웹훅 발신과 X-Webhook-Token 인증이 함께 쓰는 공유 토큰. 설정이 없으면 ''
+function ts_webhook_token()
+{
+    return ts_config_value(ts_load_config_file('webhook.php'), 'token', 'AUTO_IMPROVE_WEBHOOK_TOKEN');
+}
+
 // URL·토큰이 둘 다 있을 때만 발신. 응답 내용은 무시한다 (mod_php 라 최대 1.5초 동기 대기)
 function ts_send_feedback_webhook($event, $feedbackId)
 {
-    $config = ts_load_config_file('webhook.php');
-    $url = ts_config_value($config, 'url', 'AUTO_IMPROVE_WEBHOOK_URL');
-    $token = ts_config_value($config, 'token', 'AUTO_IMPROVE_WEBHOOK_TOKEN');
+    $url = ts_config_value(ts_load_config_file('webhook.php'), 'url', 'AUTO_IMPROVE_WEBHOOK_URL');
+    $token = ts_webhook_token();
     if ($url === '' || $token === '') {
         return;
     }
@@ -1126,6 +1131,39 @@ function ts_load_session()
         return null;
     }
     return array('tokenHash' => $tokenHash, 'userRow' => $userRow, 'userId' => (int)$userRow['id']);
+}
+
+// 요청의 X-Webhook-Token 헤더 값. 없으면 ''
+function ts_request_webhook_token()
+{
+    if (isset($_SERVER['HTTP_X_WEBHOOK_TOKEN']) && is_string($_SERVER['HTTP_X_WEBHOOK_TOKEN'])) {
+        return $_SERVER['HTTP_X_WEBHOOK_TOKEN'];
+    }
+    if (function_exists('getallheaders')) {
+        $headers = getallheaders();
+        if (is_array($headers)) {
+            foreach ($headers as $name => $value) {
+                if (strcasecmp((string)$name, 'X-Webhook-Token') === 0 && is_string($value)) {
+                    return $value;
+                }
+            }
+        }
+    }
+    return '';
+}
+
+// 헤더나 서버 토큰이 비어 있으면 비교 없이 불일치. 비교는 타이밍 안전(hash_equals)
+function ts_webhook_token_matches()
+{
+    $given = ts_request_webhook_token();
+    if ($given === '') {
+        return false;
+    }
+    $expected = ts_webhook_token();
+    if ($expected === '') {
+        return false;
+    }
+    return hash_equals($expected, $given);
 }
 
 function ts_cookie_options($expires)
@@ -2062,6 +2100,10 @@ $GLOBALS['TS_ACTIONS'] = array(
     'feedback_update_status' => array('method' => 'POST', 'auth' => 'login', 'perm' => 'is_admin', 'handler' => 'ts_action_feedback_update_status'),
 );
 
+// X-Webhook-Token 이 일치하면 세션 없이 관리자 권한으로 통과하는 action (dev-server.mjs와 동일).
+// 토큰 경로의 ctx 에는 사용자 정보가 없으므로 이 목록의 핸들러는 $ctx['userRow']·$ctx['userId'] 를 쓰면 안 된다.
+$GLOBALS['TS_WEBHOOK_TOKEN_ACTIONS'] = array('feedbacks', 'feedback_update_status');
+
 // ---------------------------------------------------------------------------
 // 요청 처리
 // ---------------------------------------------------------------------------
@@ -2122,12 +2164,17 @@ function ts_handle_request()
     // ④ 인증 ⑤ 권한
     $ctx = null;
     if ($def['auth'] !== 'public') {
-        $ctx = ts_load_session();
-        if ($ctx === null) {
-            ts_fail('unauthorized');
-        }
-        if ($def['perm'] !== null && (int)$ctx['userRow'][$def['perm']] !== 1) {
-            ts_fail('forbidden');
+        if (in_array($actionName, $GLOBALS['TS_WEBHOOK_TOKEN_ACTIONS'], true) && ts_webhook_token_matches()) {
+            $ctx = array('tokenHash' => null, 'userRow' => null, 'userId' => null, 'viaWebhookToken' => true);
+        } else {
+            // 토큰 불일치·누락은 기존 세션 쿠키 인증으로 폴백
+            $ctx = ts_load_session();
+            if ($ctx === null) {
+                ts_fail('unauthorized');
+            }
+            if ($def['perm'] !== null && (int)$ctx['userRow'][$def['perm']] !== 1) {
+                ts_fail('forbidden');
+            }
         }
     }
     // ⑥~⑧ 필드 검증·참조·충돌은 핸들러 내부
