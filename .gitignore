@@ -1,3 +1,5 @@
+api/secret.php
+api/webhook.php
 api/data/*.sqlite
 api/data/*.sqlite-journal
 api/data/*.sqlite-wal

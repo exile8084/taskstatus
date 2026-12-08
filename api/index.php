@@ -14,6 +14,15 @@ define('TS_MAX_LOGIN_PIN_LENGTH', 32);
 define('TS_MAX_DESCRIPTION_LENGTH', 500);
 define('TS_MAX_POS', 20000); // 파트 좌표 상한(정수 픽셀)
 $GLOBALS['TS_PART_STATUSES'] = array('not_started', 'in_progress', 'paused', 'done');
+// 개선 요청·오류 신고 (feedbacks) — dev-server.mjs와 같은 값
+define('TS_MAX_FEEDBACK_TITLE_LENGTH', 100);
+define('TS_MAX_FEEDBACK_CONTENT_LENGTH', 5000);
+define('TS_MAX_FEEDBACK_NOTE_LENGTH', 5000);
+$GLOBALS['TS_FEEDBACK_STATUSES'] = array('open', 'reviewing', 'in_progress', 'done', 'needs_review', 'rejected');
+define('TS_GEMINI_TITLE_URL', 'https://generativelanguage.googleapis.com/v1beta/models/gemini-3.5-flash:generateContent');
+define('TS_GEMINI_TITLE_TIMEOUT_MS', 10000);
+define('TS_GEMINI_TITLE_PROMPT', '다음 개선 요청 내용을 30자 이내의 짧은 한국어 제목 한 줄로만 답하라');
+define('TS_WEBHOOK_TIMEOUT_MS', 1500);
 // 존재하지 않는 사용자 로그인 시에도 해시 계산 시간을 맞추기 위한 더미 해시(3.1 테스트 벡터)
 define('TS_DUMMY_PIN_HASH', 'pbkdf2_sha256$60000$dGFza3N0YXR1cy1zYWx0IQ==$tuz23KBg3HIHcyWA7vjrXWWmcxKkL6IYy3odnsDuMU4=');
 
@@ -152,6 +161,20 @@ CREATE TABLE IF NOT EXISTS part_teams (
   PRIMARY KEY (part_id, team_id)
 );
 CREATE INDEX IF NOT EXISTS idx_part_teams_team ON part_teams(team_id);
+
+CREATE TABLE IF NOT EXISTS feedbacks (
+  id               INTEGER PRIMARY KEY AUTOINCREMENT,
+  title            TEXT    NOT NULL DEFAULT '',
+  content          TEXT    NOT NULL,
+  status           TEXT    NOT NULL DEFAULT 'open' CHECK (status IN ('open','reviewing','in_progress','done','needs_review','rejected')),
+  ai_note          TEXT    NOT NULL DEFAULT '',
+  commit_sha       TEXT    NOT NULL DEFAULT '',
+  created_by       INTEGER NULL REFERENCES users(id) ON DELETE SET NULL,
+  created_by_name  TEXT    NOT NULL DEFAULT '',
+  created_at       TEXT    NOT NULL,
+  updated_at       TEXT    NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_feedbacks_status ON feedbacks(status);
 SQL
 );
 
@@ -593,6 +616,27 @@ function ts_to_part_team($r)
     );
 }
 
+// ---------------------------------------------------------------------------
+// 개선 요청 조회·직렬화
+// ---------------------------------------------------------------------------
+define('TS_FEEDBACK_SELECT', 'SELECT id, title, content, status, ai_note, commit_sha, created_by, created_by_name, created_at, updated_at FROM feedbacks');
+
+function ts_to_feedback($r)
+{
+    return array(
+        'id' => (int)$r['id'],
+        'title' => (string)$r['title'],
+        'content' => (string)$r['content'],
+        'status' => (string)$r['status'],
+        'ai_note' => (string)$r['ai_note'],
+        'commit_sha' => (string)$r['commit_sha'],
+        'created_by' => ts_nullable_int($r['created_by']),
+        'created_by_name' => (string)$r['created_by_name'],
+        'created_at' => (string)$r['created_at'],
+        'updated_at' => (string)$r['updated_at'],
+    );
+}
+
 function ts_to_team_brief($r)
 {
     return array(
@@ -816,6 +860,238 @@ function ts_require_login_pin($body, $field)
     return $v;
 }
 
+// 개선 요청 제목: trim 후 0~100자 ('' 이면 빈 제목)
+function ts_require_feedback_title($body)
+{
+    $v = array_key_exists('title', $body) ? $body['title'] : null;
+    if (!is_string($v)) {
+        ts_fail('validation_error', 'title');
+    }
+    $t = trim($v);
+    $len = ts_code_point_length($t);
+    if ($len < 0 || $len > TS_MAX_FEEDBACK_TITLE_LENGTH) {
+        ts_fail('validation_error', 'title');
+    }
+    return $t;
+}
+
+// 개선 요청 내용: trim 후 1~5000자
+function ts_require_feedback_content($body)
+{
+    $v = array_key_exists('content', $body) ? $body['content'] : null;
+    if (!is_string($v)) {
+        ts_fail('validation_error', 'content');
+    }
+    $t = trim($v);
+    $len = ts_code_point_length($t);
+    if ($len < 1 || $len > TS_MAX_FEEDBACK_CONTENT_LENGTH) {
+        ts_fail('validation_error', 'content');
+    }
+    return $t;
+}
+
+function ts_require_feedback_status($body)
+{
+    $v = array_key_exists('status', $body) ? $body['status'] : null;
+    if (!is_string($v) || !in_array($v, $GLOBALS['TS_FEEDBACK_STATUSES'], true)) {
+        ts_fail('validation_error', 'status');
+    }
+    return $v;
+}
+
+function ts_require_feedback_note($body)
+{
+    $v = array_key_exists('ai_note', $body) ? $body['ai_note'] : null;
+    if (!is_string($v)) {
+        ts_fail('validation_error', 'ai_note');
+    }
+    $len = ts_code_point_length($v);
+    if ($len < 0 || $len > TS_MAX_FEEDBACK_NOTE_LENGTH) {
+        ts_fail('validation_error', 'ai_note');
+    }
+    return $v;
+}
+
+function ts_require_commit_sha($body)
+{
+    $v = array_key_exists('commit_sha', $body) ? $body['commit_sha'] : null;
+    if (!is_string($v) || ($v !== '' && !preg_match('/^[0-9a-f]{7,40}$/D', $v))) {
+        ts_fail('validation_error', 'commit_sha');
+    }
+    return $v;
+}
+
+// ---------------------------------------------------------------------------
+// 개선 요청 외부 호출 (Gemini 제목 생성, 자동 처리 웹훅) — 실패해도 예외를 던지지 않는다
+// ---------------------------------------------------------------------------
+
+// 같은 폴더의 설정 파일(secret.php, webhook.php)을 읽는다. 없거나 배열이 아니면 빈 배열
+function ts_load_config_file($name)
+{
+    static $cache = array();
+    if (array_key_exists($name, $cache)) {
+        return $cache[$name];
+    }
+    $config = array();
+    $path = __DIR__ . '/' . $name;
+    if (is_file($path)) {
+        try {
+            $loaded = require $path;
+            if (is_array($loaded)) {
+                $config = $loaded;
+            } else {
+                error_log('[taskstatus] ' . $name . ' 이 배열을 반환하지 않아 무시함');
+            }
+        } catch (Throwable $e) {
+            error_log('[taskstatus] ' . $name . ' 읽기 실패: ' . $e->getMessage());
+        }
+    }
+    $cache[$name] = $config;
+    return $config;
+}
+
+// 설정 파일 값이 비어 있으면 환경 변수를 쓴다. 둘 다 없으면 ''
+function ts_config_value($config, $key, $envName)
+{
+    if (isset($config[$key]) && is_string($config[$key]) && $config[$key] !== '') {
+        return $config[$key];
+    }
+    $env = getenv($envName);
+    return is_string($env) ? $env : '';
+}
+
+// JSON POST. 성공(2xx)이면 응답 본문, 실패·시간 초과·HTTP 수단 없음이면 null
+function ts_http_post_json($url, $headers, $payload, $timeoutMs)
+{
+    $json = json_encode($payload, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES);
+    if ($json === false) {
+        error_log('[taskstatus] http post: json_encode 실패');
+        return null;
+    }
+    $headerLines = array('Content-Type: application/json');
+    foreach ($headers as $name => $value) {
+        $headerLines[] = $name . ': ' . $value;
+    }
+    try {
+        if (function_exists('curl_init')) {
+            $ch = curl_init($url);
+            if ($ch === false) {
+                error_log('[taskstatus] http post: curl_init 실패');
+                return null;
+            }
+            curl_setopt($ch, CURLOPT_POST, true);
+            curl_setopt($ch, CURLOPT_POSTFIELDS, $json);
+            curl_setopt($ch, CURLOPT_HTTPHEADER, $headerLines);
+            curl_setopt($ch, CURLOPT_RETURNTRANSFER, true);
+            curl_setopt($ch, CURLOPT_FOLLOWLOCATION, false);
+            curl_setopt($ch, CURLOPT_NOSIGNAL, true);
+            curl_setopt($ch, CURLOPT_TIMEOUT_MS, (int)$timeoutMs);
+            curl_setopt($ch, CURLOPT_CONNECTTIMEOUT_MS, (int)$timeoutMs);
+            $response = curl_exec($ch);
+            $errno = (int)curl_errno($ch);
+            $error = (string)curl_error($ch);
+            $status = (int)curl_getinfo($ch, CURLINFO_HTTP_CODE);
+            curl_close($ch);
+            if ($response === false || $errno !== 0) {
+                error_log('[taskstatus] http post 실패(curl ' . $errno . '): ' . $error);
+                return null;
+            }
+            if ($status < 200 || $status > 299) {
+                error_log('[taskstatus] http post 실패: HTTP ' . $status);
+                return null;
+            }
+            return is_string($response) ? $response : '';
+        }
+        if (ini_get('allow_url_fopen')) {
+            $context = stream_context_create(array(
+                'http' => array(
+                    'method' => 'POST',
+                    'header' => implode("\r\n", $headerLines),
+                    'content' => $json,
+                    'timeout' => ((int)$timeoutMs) / 1000,
+                    'ignore_errors' => true,
+                    'follow_location' => 0,
+                ),
+            ));
+            $http_response_header = array();
+            $response = @file_get_contents($url, false, $context);
+            if ($response === false) {
+                error_log('[taskstatus] http post 실패(stream)');
+                return null;
+            }
+            $status = 0;
+            if (isset($http_response_header[0]) && preg_match('#^HTTP/\S+\s+(\d{3})#', (string)$http_response_header[0], $m)) {
+                $status = (int)$m[1];
+            }
+            if ($status < 200 || $status > 299) {
+                error_log('[taskstatus] http post 실패: HTTP ' . $status);
+                return null;
+            }
+            return $response;
+        }
+        error_log('[taskstatus] http post 건너뜀: cURL·allow_url_fopen 모두 사용 불가');
+        return null;
+    } catch (Throwable $e) {
+        error_log('[taskstatus] http post 예외: ' . $e->getMessage());
+        return null;
+    }
+}
+
+// 응답 첫 줄을 trim, 앞뒤 따옴표 제거, 코드포인트 100자로 자른다
+function ts_normalize_generated_title($text)
+{
+    if (!is_string($text)) {
+        return '';
+    }
+    $lines = preg_split('/\r\n|\r|\n/', trim($text));
+    $firstLine = is_array($lines) && isset($lines[0]) ? $lines[0] : '';
+    $unquoted = preg_replace('/^["\'`“”‘’「」『』]+|["\'`“”‘’「」『』]+$/u', '', trim($firstLine));
+    if (!is_string($unquoted)) {
+        return '';
+    }
+    $unquoted = trim($unquoted);
+    if (preg_match_all('/./us', $unquoted, $chars) === false) {
+        return '';
+    }
+    return trim(implode('', array_slice($chars[0], 0, TS_MAX_FEEDBACK_TITLE_LENGTH)));
+}
+
+function ts_generate_feedback_title($content)
+{
+    $key = ts_config_value(ts_load_config_file('secret.php'), 'gemini_api_key', 'GEMINI_API_KEY');
+    if ($key === '') {
+        return '';
+    }
+    $payload = array('contents' => array(array('parts' => array(array('text' => TS_GEMINI_TITLE_PROMPT . "\n\n" . $content)))));
+    $response = ts_http_post_json(TS_GEMINI_TITLE_URL, array('x-goog-api-key' => $key), $payload, TS_GEMINI_TITLE_TIMEOUT_MS);
+    if ($response === null) {
+        return '';
+    }
+    $data = json_decode($response, true);
+    if (!is_array($data) || !isset($data['candidates'][0]['content']['parts'][0]['text'])) {
+        error_log('[taskstatus] gemini title: 응답 형식 불일치');
+        return '';
+    }
+    return ts_normalize_generated_title($data['candidates'][0]['content']['parts'][0]['text']);
+}
+
+// URL·토큰이 둘 다 있을 때만 발신. 응답 내용은 무시한다 (mod_php 라 최대 1.5초 동기 대기)
+function ts_send_feedback_webhook($event, $feedbackId)
+{
+    $config = ts_load_config_file('webhook.php');
+    $url = ts_config_value($config, 'url', 'AUTO_IMPROVE_WEBHOOK_URL');
+    $token = ts_config_value($config, 'token', 'AUTO_IMPROVE_WEBHOOK_TOKEN');
+    if ($url === '' || $token === '') {
+        return;
+    }
+    ts_http_post_json(
+        $url,
+        array('X-Webhook-Token' => $token),
+        array('event' => $event, 'feedback_id' => (int)$feedbackId),
+        TS_WEBHOOK_TIMEOUT_MS
+    );
+}
+
 // ---------------------------------------------------------------------------
 // 세션 / 쿠키 (3.2, 3.3)
 // ---------------------------------------------------------------------------
@@ -923,7 +1199,12 @@ function ts_action_logout($body, $ctx)
 
 function ts_action_me($body, $ctx)
 {
-    return array('user' => ts_to_user_detail($ctx['userRow']));
+    $needsReviewCount = 0;
+    if ((int)$ctx['userRow']['is_admin'] === 1) {
+        $row = ts_get("SELECT COUNT(*) AS c FROM feedbacks WHERE status = 'needs_review'");
+        $needsReviewCount = $row === null ? 0 : (int)$row['c'];
+    }
+    return array('user' => ts_to_user_detail($ctx['userRow']), 'needsReviewCount' => $needsReviewCount);
 }
 
 function ts_action_change_pin($body, $ctx)
@@ -1313,6 +1594,7 @@ function ts_action_user_delete($body, $ctx)
         ts_run('DELETE FROM sessions WHERE user_id = ?', array($userId));
         ts_run('UPDATE projects SET created_by = NULL WHERE created_by = ?', array($userId));
         ts_run('UPDATE part_teams SET updated_by = NULL WHERE updated_by = ?', array($userId));
+        ts_run('UPDATE feedbacks SET created_by = NULL WHERE created_by = ?', array($userId));
         ts_run('DELETE FROM users WHERE id = ?', array($userId));
     });
     return array();
@@ -1644,7 +1926,102 @@ function ts_action_part_team_status($body, $ctx)
     return array('part_team' => ts_to_part_team(ts_load_part_team_row($partId, $teamId)));
 }
 
-// action 정의: 32개 (dev-server.mjs와 동일 이름·메서드·권한)
+// ---------------------------------------------------------------------------
+// 개선 요청·오류 신고 action
+// ---------------------------------------------------------------------------
+function ts_action_feedbacks($body, $ctx)
+{
+    return array('feedbacks' => array_map('ts_to_feedback', ts_all(TS_FEEDBACK_SELECT . ' ORDER BY id DESC')));
+}
+
+// ① 검증 → ② (제목이 비면) Gemini 제목 생성, 트랜잭션 밖 → ③ INSERT·재조회 → ④ 커밋 뒤 웹훅
+function ts_action_feedback_create($body, $ctx)
+{
+    $title = ts_has($body, 'title') ? ts_require_feedback_title($body) : '';
+    $content = ts_require_feedback_content($body);
+    if ($title === '') {
+        $title = ts_generate_feedback_title($content);
+    }
+    $row = ts_tx(function () use ($ctx, $title, $content) {
+        // 제목 생성 대기 중 작성자가 삭제됐으면 created_by 는 NULL 로 저장
+        $author = ts_get('SELECT id FROM users WHERE id = ?', array($ctx['userId']));
+        $now = ts_now();
+        ts_run(
+            'INSERT INTO feedbacks (title, content, status, ai_note, commit_sha, created_by, created_by_name, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)',
+            array(
+                $title,
+                $content,
+                'open',
+                '',
+                '',
+                $author !== null ? (int)$ctx['userId'] : null,
+                (string)$ctx['userRow']['name'],
+                $now,
+                $now,
+            )
+        );
+        return ts_get(TS_FEEDBACK_SELECT . ' WHERE id = ?', array(ts_last_id()));
+    });
+    ts_send_feedback_webhook('feedback_created', (int)$row['id']);
+    return array('feedback' => ts_to_feedback($row));
+}
+
+// 관리자: 모든 글 / 비관리자: 본인 글이면서 in_progress·done 이 아닐 때만
+function ts_action_feedback_delete($body, $ctx)
+{
+    $feedbackId = ts_require_id($body, 'feedback_id');
+    ts_tx(function () use ($ctx, $feedbackId) {
+        $cur = ts_get('SELECT id, status, created_by FROM feedbacks WHERE id = ?', array($feedbackId));
+        if ($cur === null) {
+            ts_fail('not_found', 'feedback_id');
+        }
+        if ((int)$ctx['userRow']['is_admin'] !== 1) {
+            $isOwner = $cur['created_by'] !== null && (int)$cur['created_by'] === (int)$ctx['userId'];
+            if (!$isOwner || $cur['status'] === 'in_progress' || $cur['status'] === 'done') {
+                ts_fail('forbidden');
+            }
+        }
+        ts_run('DELETE FROM feedbacks WHERE id = ?', array($feedbackId));
+    });
+    return array();
+}
+
+// 생략한 ai_note·commit_sha·title 은 기존 값 유지. 새 상태가 open 이면 커밋 뒤 웹훅 발신
+function ts_action_feedback_update_status($body, $ctx)
+{
+    $feedbackId = ts_require_id($body, 'feedback_id');
+    $status = ts_require_feedback_status($body);
+    $hasNote = ts_has($body, 'ai_note');
+    $aiNote = $hasNote ? ts_require_feedback_note($body) : null;
+    $hasSha = ts_has($body, 'commit_sha');
+    $commitSha = $hasSha ? ts_require_commit_sha($body) : null;
+    $hasTitle = ts_has($body, 'title');
+    $title = $hasTitle ? ts_require_feedback_title($body) : null;
+    $row = ts_tx(function () use ($feedbackId, $status, $hasNote, $aiNote, $hasSha, $commitSha, $hasTitle, $title) {
+        $cur = ts_get(TS_FEEDBACK_SELECT . ' WHERE id = ?', array($feedbackId));
+        if ($cur === null) {
+            ts_fail('not_found', 'feedback_id');
+        }
+        ts_run(
+            'UPDATE feedbacks SET title = ?, status = ?, ai_note = ?, commit_sha = ?, updated_at = ? WHERE id = ?',
+            array(
+                $hasTitle ? $title : (string)$cur['title'],
+                $status,
+                $hasNote ? $aiNote : (string)$cur['ai_note'],
+                $hasSha ? $commitSha : (string)$cur['commit_sha'],
+                ts_now(),
+                $feedbackId,
+            )
+        );
+        return ts_get(TS_FEEDBACK_SELECT . ' WHERE id = ?', array($feedbackId));
+    });
+    if ($status === 'open') {
+        ts_send_feedback_webhook('feedback_reopened', $feedbackId);
+    }
+    return array('feedback' => ts_to_feedback($row));
+}
+
+// action 정의: 36개 (dev-server.mjs와 동일 이름·메서드·권한)
 // auth: 'public' | 'login', perm: 판정할 사용자 플래그(없으면 로그인만)
 $GLOBALS['TS_ACTIONS'] = array(
     'login_users' => array('method' => 'GET', 'auth' => 'public', 'perm' => null, 'handler' => 'ts_action_login_users'),
@@ -1679,6 +2056,10 @@ $GLOBALS['TS_ACTIONS'] = array(
     'part_team_remove' => array('method' => 'POST', 'auth' => 'login', 'perm' => 'can_project_edit', 'handler' => 'ts_action_part_team_remove'),
     'part_team_move' => array('method' => 'POST', 'auth' => 'login', 'perm' => 'can_project_edit', 'handler' => 'ts_action_part_team_move'),
     'part_team_status' => array('method' => 'POST', 'auth' => 'login', 'perm' => null, 'handler' => 'ts_action_part_team_status'),
+    'feedbacks' => array('method' => 'GET', 'auth' => 'login', 'perm' => null, 'handler' => 'ts_action_feedbacks'),
+    'feedback_create' => array('method' => 'POST', 'auth' => 'login', 'perm' => null, 'handler' => 'ts_action_feedback_create'),
+    'feedback_delete' => array('method' => 'POST', 'auth' => 'login', 'perm' => null, 'handler' => 'ts_action_feedback_delete'),
+    'feedback_update_status' => array('method' => 'POST', 'auth' => 'login', 'perm' => 'is_admin', 'handler' => 'ts_action_feedback_update_status'),
 );
 
 // ---------------------------------------------------------------------------
