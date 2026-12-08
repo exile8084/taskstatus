@@ -1,5 +1,6 @@
 import { useDroppable } from '@dnd-kit/core';
 import { useLayoutEffect, useRef, type PointerEvent as ReactPointerEvent } from 'react';
+import { cardWidthFor } from '../flowPath';
 import { aggregatePartStatus, type PartTeamStatus } from '../partStatus';
 import { canChangePartTeamStatus } from '../permissions';
 import { PHRASES } from '../phrases';
@@ -8,9 +9,6 @@ import { STATUS_PART, ui } from '../ui';
 import { GripIcon, LinkIcon, PencilIcon, TrashIcon } from './icons';
 import { PartTeamChip } from './PartTeamChip';
 import type { TeamSelection } from './TeamPool';
-
-/** 파트 카드 고정 폭(px) — 포트 좌표 계산에 사용 */
-export const CARD_WIDTH = 240;
 
 /** 노드 드래그 핸들에 연결할 Pointer Events 처리기 */
 export type HandlePointerHandlers = {
@@ -22,8 +20,11 @@ export type HandlePointerHandlers = {
 
 type Props = {
   part: Part;
+  /** 캔버스 화면 px */
   x: number;
   y: number;
+  /** 배율: 카드 폭·여백·표시 항목만 바꾸고 글자 크기는 유지 */
+  zoom: number;
   partTeams: PartTeam[];
   teamsById: Map<number, TeamBrief>;
   user: UserDetail;
@@ -47,23 +48,25 @@ type Props = {
 };
 
 export function PartCard(props: Props) {
-  const { part, x, y, partTeams, teamsById, user, canEdit, busy, moving, selection, connectFrom } = props;
+  const { part, x, y, zoom, partTeams, teamsById, user, canEdit, busy, moving, selection, connectFrom } = props;
   const { setNodeRef, isOver } = useDroppable({ id: `part-${part.id}`, data: { partId: part.id }, disabled: !canEdit });
   const element = useRef<HTMLElement | null>(null);
   const onHeight = useRef(props.onHeight);
   onHeight.current = props.onHeight;
 
-  // 포트(카드 좌우 중앙) 좌표 계산을 위해 실제 높이를 알린다. offsetHeight 는 확대 배율 영향 없음.
+  // 포트(카드 좌우 중앙) 좌표 계산을 위해 실측 높이(화면 px)를 알린다. 배율에 따라 폭이 바뀌면 높이도 다시 알린다.
   useLayoutEffect(() => {
     const node = element.current;
     if (!node) return;
     onHeight.current(node.offsetHeight);
     if (typeof ResizeObserver === 'undefined') return;
     const observer = new ResizeObserver(() => onHeight.current(node.offsetHeight));
-    observer.observe(node);
+    observer.observe(node, { box: 'border-box' });
     return () => observer.disconnect();
   }, []);
 
+  const compact = zoom < 1;
+  const showDescription = zoom > 0.5;
   const status = aggregatePartStatus(partTeams.map((item) => item.status));
   const isConnectSource = connectFrom === part.id;
   const inConnectMode = connectFrom !== null;
@@ -78,14 +81,15 @@ export function PartCard(props: Props) {
         setNodeRef(node);
       }}
       data-part-id={part.id}
-      style={{ left: x, top: y, width: CARD_WIDTH }}
-      className={`absolute flex flex-col gap-2 rounded-lg border-2 p-2 shadow-sm ${STATUS_PART[status]} ${
+      style={{ left: x, top: y, width: cardWidthFor(zoom) }}
+      className={`absolute flex flex-col rounded-lg border-2 shadow-sm ${compact ? 'gap-1 p-1' : 'gap-2 p-2'} ${STATUS_PART[status]} ${
         isOver ? 'ring-2 ring-blue-500' : ''
       } ${isConnectSource ? 'ring-2 ring-violet-500' : ''} ${moving ? 'z-20 shadow-lg' : 'z-10'} has-[[role=menu]]:z-30`}
     >
+      {/* 포트 원 중심은 카드 좌우 바깥 테두리(border 2px 감안)에 맞춘다. */}
       {/* 입력 포트 (왼쪽 중앙) */}
       <span
-        className="absolute -left-2 top-1/2 size-3.5 -translate-y-1/2 rounded-full border-2 border-slate-500 bg-white"
+        className="absolute -left-[9px] top-1/2 size-3.5 -translate-y-1/2 rounded-full border-2 border-slate-500 bg-white"
         data-input-port={part.id}
         aria-label={PHRASES.flow.inputPort(part.name)}
         role="img"
@@ -97,31 +101,32 @@ export function PartCard(props: Props) {
           role="button"
           aria-label={PHRASES.flow.outputPort(part.name)}
           title={PHRASES.flow.outputPort(part.name)}
-          className="absolute -right-3 top-1/2 flex size-6 -translate-y-1/2 cursor-crosshair touch-none items-center justify-center"
+          className="absolute -right-3.5 top-1/2 flex size-6 -translate-y-1/2 cursor-crosshair touch-none items-center justify-center"
         >
           <span className="size-3.5 rounded-full border-2 border-slate-600 bg-slate-600" />
         </span>
       ) : (
-        <span className="absolute -right-2 top-1/2 size-3.5 -translate-y-1/2 rounded-full border-2 border-slate-500 bg-slate-500" />
+        <span className="absolute -right-[9px] top-1/2 size-3.5 -translate-y-1/2 rounded-full border-2 border-slate-500 bg-slate-500" />
       )}
 
-      <div className="flex items-start gap-1">
+      {/* 좁은 카드에서는 버튼 줄 아래에 제목을 전체 폭으로 둔다. */}
+      <div className={`flex items-start gap-1 ${compact ? 'flex-wrap' : ''}`}>
         {canEdit && (
           <span
             {...props.handleHandlers}
             role="button"
             aria-label={PHRASES.flow.dragHandle(part.name)}
             title={PHRASES.flow.dragHandle(part.name)}
-            className="-ml-1 inline-flex size-8 shrink-0 cursor-grab touch-none items-center justify-center rounded-md text-slate-400 hover:bg-white/70 active:cursor-grabbing"
+            className={`${compact ? '' : '-ml-1 '}inline-flex size-8 shrink-0 cursor-grab touch-none items-center justify-center rounded-md text-slate-400 hover:bg-white/70 active:cursor-grabbing`}
           >
             <GripIcon />
           </span>
         )}
-        <div className="min-w-0 flex-1 pt-1">
+        <div className={`min-w-0 ${compact ? 'order-last basis-full px-1' : 'flex-1 pt-1'}`}>
           <h3 className="break-words text-sm font-semibold leading-snug" title={PHRASES.status[status]}>
             {part.name}
           </h3>
-          {part.description && (
+          {showDescription && part.description && (
             <p className="line-clamp-2 break-words text-xs text-slate-500" title={part.description}>
               {part.description}
             </p>
@@ -129,7 +134,7 @@ export function PartCard(props: Props) {
         </div>
         {canEdit && (
           <>
-            <button type="button" className={`${ui.icon} size-7`} aria-label={PHRASES.flow.editPart(part.name)} onClick={props.onEdit}>
+            <button type="button" className={`${ui.icon} size-7 ${compact ? 'ml-auto' : ''}`} aria-label={PHRASES.flow.editPart(part.name)} onClick={props.onEdit}>
               <PencilIcon />
             </button>
             <button type="button" className={`${ui.icon} size-7`} aria-label={PHRASES.flow.deletePart(part.name)} onClick={props.onDelete}>
