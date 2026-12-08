@@ -76,7 +76,17 @@ jobs:
             fi
           done
 
+          # NAS 에만 두는 시크릿 설정이 산출물에 섞이면 중단한다.
+          for file in api/secret.php api/webhook.php; do
+            if [ -e "$worktree/$file" ]; then
+              echo "배포 산출물에 시크릿 설정 포함: $file" >&2
+              exit 1
+            fi
+          done
+
           printf '%s\n' \
+            'api/secret.php' \
+            'api/webhook.php' \
             'api/data/*.sqlite' \
             'api/data/*.sqlite-journal' \
             'api/data/*.sqlite-wal' \
@@ -84,12 +94,12 @@ jobs:
             > "$worktree/.gitignore"
 
           git -C "$worktree" add -A
+          # 산출물이 같아도 main SHA 마다 배포 커밋을 남긴다(자동 처리의 배포 완료 확인용).
           if git -C "$worktree" diff --cached --quiet; then
-            echo "변경 없음: 배포 커밋을 만들지 않습니다."
-            exit 0
+            echo "산출물 변경 없음: 빈 배포 커밋을 만듭니다."
           fi
           git -C "$worktree" \
             -c user.name='github-actions[bot]' \
             -c user.email='41898282+github-actions[bot]@users.noreply.github.com' \
-            commit -m "Deploy: main $GITHUB_SHA"
+            commit --allow-empty -m "Deploy: main $GITHUB_SHA"
           git -C "$worktree" push origin deploy
