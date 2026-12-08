@@ -29,6 +29,15 @@ const MAX_LOGIN_PIN_LENGTH = 32;
 const MAX_DESCRIPTION_LENGTH = 500;
 const MAX_POS = 20000; // 파트 좌표 상한(정수 픽셀)
 const PART_STATUSES = ['not_started', 'in_progress', 'paused', 'done'];
+// 개선 요청·오류 신고 (feedbacks) — index.php와 같은 값
+const MAX_FEEDBACK_TITLE_LENGTH = 100;
+const MAX_FEEDBACK_CONTENT_LENGTH = 5000;
+const MAX_FEEDBACK_NOTE_LENGTH = 5000;
+const FEEDBACK_STATUSES = ['open', 'reviewing', 'in_progress', 'done', 'needs_review', 'rejected'];
+const GEMINI_TITLE_URL = 'https://generativelanguage.googleapis.com/v1beta/models/gemini-3.5-flash:generateContent';
+const GEMINI_TITLE_TIMEOUT_MS = 10000;
+const GEMINI_TITLE_PROMPT = '다음 개선 요청 내용을 30자 이내의 짧은 한국어 제목 한 줄로만 답하라';
+const WEBHOOK_TIMEOUT_MS = 1500;
 // 존재하지 않는 사용자 로그인 시에도 해시 계산 시간을 맞추기 위한 더미 해시(3.1 테스트 벡터)
 const DUMMY_PIN_HASH = 'pbkdf2_sha256$60000$dGFza3N0YXR1cy1zYWx0IQ==$tuz23KBg3HIHcyWA7vjrXWWmcxKkL6IYy3odnsDuMU4=';
 
@@ -167,6 +176,20 @@ CREATE TABLE IF NOT EXISTS part_teams (
   PRIMARY KEY (part_id, team_id)
 );
 CREATE INDEX IF NOT EXISTS idx_part_teams_team ON part_teams(team_id);
+
+CREATE TABLE IF NOT EXISTS feedbacks (
+  id               INTEGER PRIMARY KEY AUTOINCREMENT,
+  title            TEXT    NOT NULL DEFAULT '',
+  content          TEXT    NOT NULL,
+  status           TEXT    NOT NULL DEFAULT 'open' CHECK (status IN ('open','reviewing','in_progress','done','needs_review','rejected')),
+  ai_note          TEXT    NOT NULL DEFAULT '',
+  commit_sha       TEXT    NOT NULL DEFAULT '',
+  created_by       INTEGER NULL REFERENCES users(id) ON DELETE SET NULL,
+  created_by_name  TEXT    NOT NULL DEFAULT '',
+  created_at       TEXT    NOT NULL,
+  updated_at       TEXT    NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_feedbacks_status ON feedbacks(status);
 `;
 
 // ---------------------------------------------------------------------------
@@ -507,6 +530,26 @@ function toTeamBrief(r) {
   };
 }
 
+// ---------------------------------------------------------------------------
+// 개선 요청 조회·직렬화
+// ---------------------------------------------------------------------------
+const FEEDBACK_SELECT = 'SELECT id, title, content, status, ai_note, commit_sha, created_by, created_by_name, created_at, updated_at FROM feedbacks';
+
+function toFeedback(r) {
+  return {
+    id: Number(r.id),
+    title: r.title,
+    content: r.content,
+    status: r.status,
+    ai_note: r.ai_note,
+    commit_sha: r.commit_sha,
+    created_by: nullableInt(r.created_by),
+    created_by_name: r.created_by_name,
+    created_at: r.created_at,
+    updated_at: r.updated_at,
+  };
+}
+
 function listDepartmentBriefs() {
   return all('SELECT id, name, sort_order FROM departments ORDER BY sort_order ASC, id ASC').map(toDepartmentBrief);
 }
@@ -652,6 +695,104 @@ function requireLoginPin(body, field) {
   return v;
 }
 
+// 개선 요청 제목: trim 후 0~100자 ('' 이면 빈 제목)
+function requireFeedbackTitle(body) {
+  const v = body.title;
+  if (typeof v !== 'string') fail('validation_error', 'title');
+  const t = phpTrim(v);
+  if (codePointLength(t) > MAX_FEEDBACK_TITLE_LENGTH) fail('validation_error', 'title');
+  return t;
+}
+
+// 개선 요청 내용: trim 후 1~5000자
+function requireFeedbackContent(body) {
+  const v = body.content;
+  if (typeof v !== 'string') fail('validation_error', 'content');
+  const t = phpTrim(v);
+  const len = codePointLength(t);
+  if (len < 1 || len > MAX_FEEDBACK_CONTENT_LENGTH) fail('validation_error', 'content');
+  return t;
+}
+
+function requireFeedbackStatus(body) {
+  const v = body.status;
+  if (typeof v !== 'string' || !FEEDBACK_STATUSES.includes(v)) fail('validation_error', 'status');
+  return v;
+}
+
+function requireFeedbackNote(body) {
+  const v = body.ai_note;
+  if (typeof v !== 'string' || codePointLength(v) > MAX_FEEDBACK_NOTE_LENGTH) fail('validation_error', 'ai_note');
+  return v;
+}
+
+function requireCommitSha(body) {
+  const v = body.commit_sha;
+  if (typeof v !== 'string' || (v !== '' && !/^[0-9a-f]{7,40}$/.test(v))) fail('validation_error', 'commit_sha');
+  return v;
+}
+
+// ---------------------------------------------------------------------------
+// 개선 요청 외부 호출 (Gemini 제목 생성, 자동 처리 웹훅) — 실패해도 예외를 던지지 않는다
+// ---------------------------------------------------------------------------
+function envValue(name) {
+  const v = process.env[name];
+  return typeof v === 'string' ? v : '';
+}
+
+const TITLE_QUOTE_RE = /^["'`“”‘’「」『』]+|["'`“”‘’「」『』]+$/gu;
+
+// 응답 첫 줄을 trim, 앞뒤 따옴표 제거, 코드포인트 100자로 자른다
+function normalizeGeneratedTitle(text) {
+  if (typeof text !== 'string') return '';
+  const firstLine = phpTrim(text).split(/\r\n|\r|\n/)[0];
+  const unquoted = phpTrim(phpTrim(firstLine).replace(TITLE_QUOTE_RE, ''));
+  return phpTrim([...unquoted].slice(0, MAX_FEEDBACK_TITLE_LENGTH).join(''));
+}
+
+async function generateFeedbackTitle(content) {
+  const key = envValue('GEMINI_API_KEY');
+  if (key === '') return '';
+  try {
+    const res = await fetch(GEMINI_TITLE_URL, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'x-goog-api-key': key },
+      body: JSON.stringify({ contents: [{ parts: [{ text: `${GEMINI_TITLE_PROMPT}\n\n${content}` }] }] }),
+      signal: AbortSignal.timeout(GEMINI_TITLE_TIMEOUT_MS),
+    });
+    if (!res.ok) {
+      console.error(`[dev-server] gemini title failed: HTTP ${res.status}`);
+      return '';
+    }
+    const data = await res.json();
+    return normalizeGeneratedTitle(data?.candidates?.[0]?.content?.parts?.[0]?.text);
+  } catch (e) {
+    console.error('[dev-server] gemini title failed:', e && e.message ? e.message : e);
+    return '';
+  }
+}
+
+// 응답을 기다리지 않고 발신만 한다 (URL·토큰이 둘 다 있을 때만)
+function sendFeedbackWebhook(event, feedbackId) {
+  const url = envValue('AUTO_IMPROVE_WEBHOOK_URL');
+  const token = envValue('AUTO_IMPROVE_WEBHOOK_TOKEN');
+  if (url === '' || token === '') return;
+  try {
+    fetch(url, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Webhook-Token': token },
+      body: JSON.stringify({ event, feedback_id: feedbackId }),
+      signal: AbortSignal.timeout(WEBHOOK_TIMEOUT_MS),
+    })
+      .then((res) => res.body?.cancel())
+      .catch((e) => {
+        console.error('[dev-server] webhook failed:', e && e.message ? e.message : e);
+      });
+  } catch (e) {
+    console.error('[dev-server] webhook failed:', e && e.message ? e.message : e);
+  }
+}
+
 // ---------------------------------------------------------------------------
 // 세션 / 쿠키 (3.2, 3.3)
 // ---------------------------------------------------------------------------
@@ -740,7 +881,11 @@ function actionLogout(body, ctx, res, req) {
 }
 
 function actionMe(body, ctx) {
-  return { user: toUserDetail(ctx.userRow) };
+  let needsReviewCount = 0;
+  if (Number(ctx.userRow.is_admin) === 1) {
+    needsReviewCount = Number(get("SELECT COUNT(*) AS c FROM feedbacks WHERE status = 'needs_review'").c);
+  }
+  return { user: toUserDetail(ctx.userRow), needsReviewCount };
 }
 
 function actionChangePin(body, ctx) {
@@ -1043,6 +1188,7 @@ function actionUserDelete(body, ctx) {
     run('DELETE FROM sessions WHERE user_id = ?', userId);
     run('UPDATE projects SET created_by = NULL WHERE created_by = ?', userId);
     run('UPDATE part_teams SET updated_by = NULL WHERE updated_by = ?', userId);
+    run('UPDATE feedbacks SET created_by = NULL WHERE created_by = ?', userId);
     run('DELETE FROM users WHERE id = ?', userId);
   });
   return {};
@@ -1382,7 +1528,86 @@ function actionPartTeamStatus(body, ctx) {
   return { part_team: toPartTeam(loadPartTeamRow(partId, teamId)) };
 }
 
-// action 정의: 32개 (index.php와 동일 이름·메서드·권한)
+// ---------------------------------------------------------------------------
+// 개선 요청·오류 신고 action
+// ---------------------------------------------------------------------------
+function actionFeedbacks() {
+  return { feedbacks: all(`${FEEDBACK_SELECT} ORDER BY id DESC`).map(toFeedback) };
+}
+
+// ① 검증 → ② (제목이 비면) Gemini 제목 생성, 트랜잭션 밖 → ③ INSERT·재조회 → ④ 커밋 뒤 웹훅
+async function actionFeedbackCreate(body, ctx) {
+  let title = has(body, 'title') ? requireFeedbackTitle(body) : '';
+  const content = requireFeedbackContent(body);
+  if (title === '') title = await generateFeedbackTitle(content);
+  const row = tx(() => {
+    // 제목 생성 대기 중 작성자가 삭제됐으면 created_by 는 NULL 로 저장
+    const author = get('SELECT id FROM users WHERE id = ?', ctx.userId);
+    const now = nowIso();
+    const id = Number(
+      run(
+        'INSERT INTO feedbacks (title, content, status, ai_note, commit_sha, created_by, created_by_name, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)',
+        title,
+        content,
+        'open',
+        '',
+        '',
+        author ? ctx.userId : null,
+        ctx.userRow.name,
+        now,
+        now,
+      ).lastInsertRowid,
+    );
+    return get(`${FEEDBACK_SELECT} WHERE id = ?`, id);
+  });
+  sendFeedbackWebhook('feedback_created', Number(row.id));
+  return { feedback: toFeedback(row) };
+}
+
+// 관리자: 모든 글 / 비관리자: 본인 글이면서 in_progress·done 이 아닐 때만
+function actionFeedbackDelete(body, ctx) {
+  const feedbackId = requireId(body, 'feedback_id');
+  tx(() => {
+    const cur = get('SELECT id, status, created_by FROM feedbacks WHERE id = ?', feedbackId);
+    if (!cur) fail('not_found', 'feedback_id');
+    if (Number(ctx.userRow.is_admin) !== 1) {
+      const isOwner = cur.created_by !== null && Number(cur.created_by) === ctx.userId;
+      if (!isOwner || cur.status === 'in_progress' || cur.status === 'done') fail('forbidden');
+    }
+    run('DELETE FROM feedbacks WHERE id = ?', feedbackId);
+  });
+  return {};
+}
+
+// 생략한 ai_note·commit_sha·title 은 기존 값 유지. 새 상태가 open 이면 커밋 뒤 웹훅 발신
+function actionFeedbackUpdateStatus(body) {
+  const feedbackId = requireId(body, 'feedback_id');
+  const status = requireFeedbackStatus(body);
+  const hasNote = has(body, 'ai_note');
+  const aiNote = hasNote ? requireFeedbackNote(body) : null;
+  const hasSha = has(body, 'commit_sha');
+  const commitSha = hasSha ? requireCommitSha(body) : null;
+  const hasTitle = has(body, 'title');
+  const title = hasTitle ? requireFeedbackTitle(body) : null;
+  const row = tx(() => {
+    const cur = get(`${FEEDBACK_SELECT} WHERE id = ?`, feedbackId);
+    if (!cur) fail('not_found', 'feedback_id');
+    run(
+      'UPDATE feedbacks SET title = ?, status = ?, ai_note = ?, commit_sha = ?, updated_at = ? WHERE id = ?',
+      hasTitle ? title : cur.title,
+      status,
+      hasNote ? aiNote : cur.ai_note,
+      hasSha ? commitSha : cur.commit_sha,
+      nowIso(),
+      feedbackId,
+    );
+    return get(`${FEEDBACK_SELECT} WHERE id = ?`, feedbackId);
+  });
+  if (status === 'open') sendFeedbackWebhook('feedback_reopened', feedbackId);
+  return { feedback: toFeedback(row) };
+}
+
+// action 정의: 36개 (index.php와 동일 이름·메서드·권한)
 // auth: 'public' | 'login', perm: 판정할 사용자 플래그(없으면 로그인만)
 const ACTIONS = {
   'login_users': { method: 'GET', auth: 'public', handler: actionLoginUsers },
@@ -1417,6 +1642,10 @@ const ACTIONS = {
   'part_team_remove': { method: 'POST', auth: 'login', perm: 'can_project_edit', handler: actionPartTeamRemove },
   'part_team_move': { method: 'POST', auth: 'login', perm: 'can_project_edit', handler: actionPartTeamMove },
   'part_team_status': { method: 'POST', auth: 'login', handler: actionPartTeamStatus },
+  'feedbacks': { method: 'GET', auth: 'login', handler: actionFeedbacks },
+  'feedback_create': { method: 'POST', auth: 'login', handler: actionFeedbackCreate },
+  'feedback_delete': { method: 'POST', auth: 'login', handler: actionFeedbackDelete },
+  'feedback_update_status': { method: 'POST', auth: 'login', perm: 'is_admin', handler: actionFeedbackUpdateStatus },
 };
 
 // ---------------------------------------------------------------------------
@@ -1501,7 +1730,7 @@ async function handleRequest(req, res) {
     ctx.query = url.searchParams; // GET 쿼리 파라미터 (requireQueryId)
   }
   // ⑥~⑧ 필드 검증·참조·충돌은 핸들러 내부
-  const result = def.handler(body, ctx, res, req);
+  const result = await def.handler(body, ctx, res, req);
   return sendJson(res, 200, { ok: true, ...result });
 }
 
