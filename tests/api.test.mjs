@@ -184,7 +184,7 @@ describe('공통 규칙: action·메서드·본문·검사 순서', () => {
     }
   });
 
-  test('18개 action: 반대 메서드는 405', async () => {
+  test('32개 action: 반대 메서드는 405', async () => {
     for (const [action, [method]] of Object.entries(ACTIONS)) {
       const other = method === 'GET' ? 'POST' : 'GET';
       const res = await c.s.request(action, { method: other, raw: other === 'POST' ? '{}' : undefined });
@@ -315,11 +315,11 @@ describe('관리자: 부서·사용자·권한', () => {
     const { department } = await c.ok('department_create', { name: '비지않음' });
     const team = await c.makeTeam('팀하나', department.id);
     let error = expectError(await c.call('department_delete', { department_id: department.id }), 'department_not_empty');
-    assert.deepEqual(error.details, { user_count: 0, team_count: 1 });
+    assert.deepEqual(error.details, { user_count: 0, team_count: 1, project_count: 0 });
     const { user } = await c.ok('user_create', { name: '소속원', department_id: department.id, pin: '1234' });
     await c.ok('team_delete', { team_id: team.id });
     error = expectError(await c.call('department_delete', { department_id: department.id }), 'department_not_empty');
-    assert.deepEqual(error.details, { user_count: 1, team_count: 0 });
+    assert.deepEqual(error.details, { user_count: 1, team_count: 0, project_count: 0 });
     await c.ok('user_delete', { user_id: user.id });
     await c.ok('department_delete', { department_id: department.id });
   });

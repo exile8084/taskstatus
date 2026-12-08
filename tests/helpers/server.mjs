@@ -58,9 +58,14 @@ export function sessionSetCookie(headers) {
   return headers.getSetCookie().find((c) => c.startsWith(`${COOKIE_NAME}=`)) ?? null;
 }
 
-export async function startServer() {
+/** @param {{ prepareDb?: (dbPath: string) => void }} [options] prepareDb: 기동 전에 기존 DB 파일을 만들 때 사용 */
+export async function startServer(options = {}) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'taskstatus-test-'));
   const dbPath = path.join(dir, 'nested', 'test.sqlite');
+  if (options.prepareDb) {
+    fs.mkdirSync(path.dirname(dbPath), { recursive: true });
+    options.prepareDb(dbPath);
+  }
   let proc = spawnServer(dbPath);
   let base;
   try {

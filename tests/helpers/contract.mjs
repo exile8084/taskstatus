@@ -12,9 +12,11 @@ export const ERRORS = {
   forbidden: [403, '권한이 없습니다.'],
   unknown_action: [404, '알 수 없는 요청입니다.'],
   not_found: [404, '대상을 찾을 수 없습니다.'],
+  project_not_found: [404, '프로젝트를 찾을 수 없습니다.'],
   method_not_allowed: [405, '허용되지 않는 요청 방식입니다.'],
   duplicate_name: [409, '같은 이름이 이미 있습니다.'],
-  department_not_empty: [409, '소속 사용자나 팀이 있어 삭제할 수 없습니다.'],
+  department_not_empty: [409, '소속 사용자·팀·프로젝트가 있어 삭제할 수 없습니다.'],
+  edge_cycle: [409, '작업 흐름이 순환하도록 연결할 수 없습니다.'],
   last_admin: [409, '마지막 관리자는 삭제하거나 관리자 권한을 해제할 수 없습니다.'],
   cannot_delete_self: [409, '자기 자신은 삭제할 수 없습니다.'],
   server_error: [500, '서버 오류가 발생했습니다.'],
@@ -40,7 +42,25 @@ export const ACTIONS = {
   user_create: ['POST', 'admin'],
   user_update: ['POST', 'admin'],
   user_delete: ['POST', 'admin'],
+  // 2차 5.6
+  projects: ['GET', 'login'],
+  project_detail: ['GET', 'login'],
+  project_create: ['POST', 'can_project_create'],
+  project_update: ['POST', 'can_project_edit'],
+  project_delete: ['POST', 'can_project_delete'],
+  part_create: ['POST', 'can_project_edit'],
+  part_update: ['POST', 'can_project_edit'],
+  part_delete: ['POST', 'can_project_edit'],
+  edge_create: ['POST', 'can_project_edit'],
+  edge_delete: ['POST', 'can_project_edit'],
+  part_team_add: ['POST', 'can_project_edit'],
+  part_team_remove: ['POST', 'can_project_edit'],
+  part_team_move: ['POST', 'can_project_edit'],
+  part_team_status: ['POST', 'login'],
 };
+
+/** 2차 3.2 상태 4종(범례 표시 순서) */
+export const PART_STATUSES = ['not_started', 'in_progress', 'paused', 'done'];
 
 export const FLAGS = [
   'can_project_create',
@@ -66,6 +86,15 @@ export const SHAPES = {
   UserSummary: ['id', 'name', 'department_id', 'department_name'],
   UserDetail: ['id', 'name', 'department_id', 'department_name', 'is_admin', ...FLAGS, 'created_at', 'updated_at'],
   Team: ['id', 'department_id', 'name', 'leader_user_id', 'sort_order', 'member_ids', 'created_at', 'updated_at'],
+  // 2차 5.3
+  Project: [
+    'id', 'department_id', 'department_name', 'name', 'description', 'is_secret', 'sort_order', 'created_by',
+    'part_count', 'created_at', 'updated_at',
+  ],
+  Part: ['id', 'project_id', 'name', 'description', 'pos_x', 'pos_y', 'sort_order', 'created_at', 'updated_at'],
+  PartEdge: ['id', 'project_id', 'from_part_id', 'to_part_id', 'created_at'],
+  PartTeam: ['part_id', 'team_id', 'status', 'updated_by', 'updated_at', 'created_at'],
+  TeamBrief: ['id', 'department_id', 'name', 'leader_user_id', 'leader_name', 'sort_order'],
 };
 
 export const TIME_RE = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$/;

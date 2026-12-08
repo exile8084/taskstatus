@@ -7,6 +7,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { describe, test } from 'node:test';
 import { ACTIONS, ERRORS, VECTOR } from './helpers/contract.mjs';
+import { SCHEMA_V1_SQL } from './helpers/schema-v1.mjs';
 import { ROOT } from './helpers/server.mjs';
 
 const read = (file) => fs.readFileSync(path.join(ROOT, file), 'utf8').replace(/\r\n/g, '\n');
@@ -123,7 +124,8 @@ function normalizeAction(method, auth, perm) {
 }
 
 describe('dev-server.mjs ↔ index.php ↔ 계약 동기화', () => {
-  test('action 18개의 이름·메서드·권한', () => {
+  test('action 32개의 이름·메서드·권한', () => {
+    assert.equal(Object.keys(ACTIONS).length, 32);
     const nodeActions = Object.fromEntries(
       [...node.matchAll(/'(\w+)': \{ method: '(\w+)', auth: '(\w+)'(?:, perm: '(\w+)')?, handler:/g)].map((m) => [
         m[1],
@@ -143,7 +145,8 @@ describe('dev-server.mjs ↔ index.php ↔ 계약 동기화', () => {
     assert.deepEqual(phpActions, ACTIONS);
   });
 
-  test('오류 code·HTTP 상태·message', () => {
+  test('오류 code·HTTP 상태·message (18개)', () => {
+    assert.equal(Object.keys(ERRORS).length, 18);
     assert.deepEqual(errorTable(node, /'(\w+)': \[(\d{3}), '([^']+)'\]/g), ERRORS);
     assert.deepEqual(errorTable(php, /'(\w+)' => array\((\d{3}), '([^']+)'\)/g), ERRORS);
   });
@@ -159,16 +162,73 @@ describe('dev-server.mjs ↔ index.php ↔ 계약 동기화', () => {
     const nodeSql = node.match(/const SCHEMA_SQL = `\n([\s\S]*?)`;/)[1].trim();
     const phpSql = php.match(/<<<'SQL'\n([\s\S]*?)\nSQL\n/)[1].trim();
     assert.equal(phpSql, nodeSql);
-    assert.equal((nodeSql.match(/CREATE TABLE IF NOT EXISTS/g) ?? []).length, 5);
+    assert.equal((nodeSql.match(/CREATE TABLE IF NOT EXISTS/g) ?? []).length, 9);
+    assert.ok(nodeSql.endsWith('CREATE INDEX IF NOT EXISTS idx_part_teams_team ON part_teams(team_id);'), '마지막 문장');
+    assert.ok(nodeSql.startsWith(SCHEMA_V1_SQL.trim()), '1차 5개 테이블 DDL 은 그대로');
+    assert.doesNotMatch(node + php, /ALTER TABLE/);
   });
 
   test('SQL 쿼리 문자열 집합 동일(트랜잭션·정리 구문 누락 점검)', () => {
     const queries = (source) => {
-      const body = source.replace(/CREATE TABLE[\s\S]*?idx_team_members_user ON team_members\(user_id\);/, '');
+      const body = source.replace(/CREATE TABLE[\s\S]*?idx_part_teams_team ON part_teams\(team_id\);/, '');
       const found = [...body.matchAll(/(['"`])((?:SELECT|INSERT|UPDATE|DELETE|BEGIN|COMMIT|ROLLBACK|PRAGMA)\b(?:(?!\1)[\s\S])*)\1/g)];
       return [...new Set(found.map((m) => m[2].replace(/\s+/g, ' ').replace(/;$/, '').trim()))].sort();
     };
     assert.deepEqual(queries(php), queries(node));
+    // 대조 대상이 2차 SQL 을 실제로 포함하는지 확인
+    for (const table of ['projects', 'parts', 'part_edges', 'part_teams']) {
+      assert.ok(queries(node).some((q) => q.includes(` ${table}`)), table);
+    }
+  });
+
+  // 상수 + 문자열 연결로 만드는 조회문은 위 정규식만으로 부족하므로 상수·조각 단위로도 대조한다.
+  test('2차 조회 상수·정렬·목록 필터 동일 (2차 2.4·5.1)', () => {
+    const flat = (s) => s.replace(/\s+/g, ' ');
+    for (const name of ['PROJECT_SELECT', 'PART_SELECT', 'EDGE_SELECT', 'PART_TEAM_SELECT']) {
+      const nodeValue = node.match(new RegExp(`const ${name} = (['\`])([\\s\\S]*?)\\1;`))?.[2];
+      const phpValue = php.match(new RegExp(`define\\('TS_${name}', '([\\s\\S]*?)'\\);`))?.[1];
+      assert.ok(nodeValue && phpValue, name);
+      assert.equal(flat(phpValue), flat(nodeValue), name);
+    }
+    for (const fragment of [
+      'WHERE p.is_secret = 0 OR ? = 1 OR p.department_id = ?',
+      'ORDER BY d.sort_order ASC, d.id ASC, p.sort_order ASC, p.id ASC',
+      'ORDER BY d.sort_order ASC, d.id ASC, t.sort_order ASC, t.id ASC',
+      'WHERE project_id = ? ORDER BY sort_order ASC, id ASC',
+      'ORDER BY part_id ASC, created_at ASC, team_id ASC',
+    ]) {
+      assert.ok(flat(node).includes(fragment), `dev-server: ${fragment}`);
+      assert.ok(flat(php).includes(fragment), `index.php: ${fragment}`);
+    }
+    // PDO: 목록 필터 인자는 int 로 바인딩해야 `? = 1` 비교가 성립한다.
+    assert.ok(php.includes("array((int)$ctx['userRow']['is_admin'], (int)$ctx['userRow']['department_id'])"));
+    assert.match(php, /PDO::PARAM_INT/);
+  });
+
+  const camelCase = (name) => name.replace(/(^|_)(\w)/g, (_, __, ch) => ch.toUpperCase());
+  const phpFunction = (name) =>
+    php.match(new RegExp(`function ts_action_${name}\\(\\$body, \\$ctx\\)\\n\\{([\\s\\S]*?)\\n\\}\\n`))[1];
+  const nodeFunction = (name) =>
+    node.match(new RegExp(`function action${camelCase(name)}\\([^)]*\\) \\{([\\s\\S]*?)\\n\\}\\n`))[1];
+
+  test('part_team_status: login 권한 + 핸들러 내부 팀장 판정, 비밀모드 판정이 먼저', () => {
+    assert.deepEqual(ACTIONS.part_team_status, ['POST', 'login']);
+    for (const [body, visible] of [
+      [phpFunction('part_team_status'), 'ts_load_visible_project('],
+      [nodeFunction('part_team_status'), 'loadVisibleProject('],
+    ]) {
+      assert.ok(body.includes('leader_user_id'), 'leader_user_id 판정 없음');
+      assert.ok(body.indexOf(visible) >= 0 && body.indexOf(visible) < body.indexOf('leader_user_id'));
+    }
+  });
+
+  test('프로젝트 범위 action 은 모두 비밀모드 판정 헬퍼를 거친다', () => {
+    const scoped = Object.keys(ACTIONS).filter((name) => /^(project_(detail|update|delete)|part_|edge_)/.test(name));
+    assert.equal(scoped.length, 12);
+    for (const name of scoped) {
+      assert.match(phpFunction(name), /\bts_load_visible_project\(/, `index.php ${name}`);
+      assert.match(nodeFunction(name), /\bloadVisibleProject\(/, `dev-server ${name}`);
+    }
   });
 
   test('쓰기 action 은 트랜잭션 헬퍼 사용', () => {
