@@ -11,6 +11,9 @@ define('TS_SESSION_TTL_SECONDS', 2592000); // 30일
 define('TS_PBKDF2_ITERATIONS', 60000);
 define('TS_MAX_BODY_BYTES', 1048576); // 1 MiB
 define('TS_MAX_LOGIN_PIN_LENGTH', 32);
+define('TS_MAX_DESCRIPTION_LENGTH', 500);
+define('TS_MAX_POS', 20000); // 파트 좌표 상한(정수 픽셀)
+$GLOBALS['TS_PART_STATUSES'] = array('not_started', 'in_progress', 'paused', 'done');
 // 존재하지 않는 사용자 로그인 시에도 해시 계산 시간을 맞추기 위한 더미 해시(3.1 테스트 벡터)
 define('TS_DUMMY_PIN_HASH', 'pbkdf2_sha256$60000$dGFza3N0YXR1cy1zYWx0IQ==$tuz23KBg3HIHcyWA7vjrXWWmcxKkL6IYy3odnsDuMU4=');
 
@@ -35,9 +38,11 @@ $GLOBALS['TS_ERRORS'] = array(
     'forbidden' => array(403, '권한이 없습니다.'),
     'unknown_action' => array(404, '알 수 없는 요청입니다.'),
     'not_found' => array(404, '대상을 찾을 수 없습니다.'),
+    'project_not_found' => array(404, '프로젝트를 찾을 수 없습니다.'),
     'method_not_allowed' => array(405, '허용되지 않는 요청 방식입니다.'),
     'duplicate_name' => array(409, '같은 이름이 이미 있습니다.'),
-    'department_not_empty' => array(409, '소속 사용자나 팀이 있어 삭제할 수 없습니다.'),
+    'department_not_empty' => array(409, '소속 사용자·팀·프로젝트가 있어 삭제할 수 없습니다.'),
+    'edge_cycle' => array(409, '작업 흐름이 순환하도록 연결할 수 없습니다.'),
     'last_admin' => array(409, '마지막 관리자는 삭제하거나 관리자 권한을 해제할 수 없습니다.'),
     'cannot_delete_self' => array(409, '자기 자신은 삭제할 수 없습니다.'),
     'server_error' => array(500, '서버 오류가 발생했습니다.'),
@@ -97,6 +102,56 @@ CREATE TABLE IF NOT EXISTS team_members (
   PRIMARY KEY (team_id, user_id)
 );
 CREATE INDEX IF NOT EXISTS idx_team_members_user ON team_members(user_id);
+
+CREATE TABLE IF NOT EXISTS projects (
+  id             INTEGER PRIMARY KEY AUTOINCREMENT,
+  department_id  INTEGER NOT NULL REFERENCES departments(id) ON DELETE RESTRICT,
+  name           TEXT    NOT NULL,
+  description    TEXT    NOT NULL DEFAULT '',
+  is_secret      INTEGER NOT NULL DEFAULT 0 CHECK (is_secret IN (0,1)),
+  sort_order     INTEGER NOT NULL DEFAULT 0,
+  created_by     INTEGER NULL REFERENCES users(id) ON DELETE SET NULL,
+  created_at     TEXT    NOT NULL,
+  updated_at     TEXT    NOT NULL,
+  UNIQUE (department_id, name)
+);
+CREATE INDEX IF NOT EXISTS idx_projects_department ON projects(department_id);
+
+CREATE TABLE IF NOT EXISTS parts (
+  id           INTEGER PRIMARY KEY AUTOINCREMENT,
+  project_id   INTEGER NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+  name         TEXT    NOT NULL,
+  description  TEXT    NOT NULL DEFAULT '',
+  pos_x        INTEGER NOT NULL DEFAULT 0,
+  pos_y        INTEGER NOT NULL DEFAULT 0,
+  sort_order   INTEGER NOT NULL DEFAULT 0,
+  created_at   TEXT    NOT NULL,
+  updated_at   TEXT    NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_parts_project ON parts(project_id);
+
+CREATE TABLE IF NOT EXISTS part_edges (
+  id            INTEGER PRIMARY KEY AUTOINCREMENT,
+  project_id    INTEGER NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+  from_part_id  INTEGER NOT NULL REFERENCES parts(id) ON DELETE CASCADE,
+  to_part_id    INTEGER NOT NULL REFERENCES parts(id) ON DELETE CASCADE,
+  created_at    TEXT    NOT NULL,
+  UNIQUE (from_part_id, to_part_id),
+  CHECK (from_part_id <> to_part_id)
+);
+CREATE INDEX IF NOT EXISTS idx_part_edges_project ON part_edges(project_id);
+CREATE INDEX IF NOT EXISTS idx_part_edges_to ON part_edges(to_part_id);
+
+CREATE TABLE IF NOT EXISTS part_teams (
+  part_id     INTEGER NOT NULL REFERENCES parts(id) ON DELETE CASCADE,
+  team_id     INTEGER NOT NULL REFERENCES teams(id) ON DELETE CASCADE,
+  status      TEXT    NOT NULL DEFAULT 'not_started' CHECK (status IN ('not_started','in_progress','paused','done')),
+  updated_by  INTEGER NULL REFERENCES users(id) ON DELETE SET NULL,
+  updated_at  TEXT    NOT NULL,
+  created_at  TEXT    NOT NULL,
+  PRIMARY KEY (part_id, team_id)
+);
+CREATE INDEX IF NOT EXISTS idx_part_teams_team ON part_teams(team_id);
 SQL
 );
 
@@ -466,6 +521,187 @@ function ts_count_other_admins($userId)
 }
 
 // ---------------------------------------------------------------------------
+// 프로젝트 / 파트 / 흐름 연결 / 파트↔팀 조회·직렬화 (5.3)
+// ---------------------------------------------------------------------------
+define('TS_PROJECT_SELECT', 'SELECT p.id, p.department_id, d.name AS department_name, p.name, p.description,
+  p.is_secret, p.sort_order, p.created_by,
+  (SELECT COUNT(*) FROM parts WHERE project_id = p.id) AS part_count,
+  p.created_at, p.updated_at
+  FROM projects p JOIN departments d ON d.id = p.department_id');
+
+define('TS_PART_SELECT', 'SELECT id, project_id, name, description, pos_x, pos_y, sort_order, created_at, updated_at FROM parts');
+define('TS_EDGE_SELECT', 'SELECT id, project_id, from_part_id, to_part_id, created_at FROM part_edges');
+define('TS_PART_TEAM_SELECT', 'SELECT part_id, team_id, status, updated_by, updated_at, created_at FROM part_teams');
+
+function ts_nullable_int($v)
+{
+    return $v === null ? null : (int)$v;
+}
+
+function ts_to_project($r)
+{
+    return array(
+        'id' => (int)$r['id'],
+        'department_id' => (int)$r['department_id'],
+        'department_name' => (string)$r['department_name'],
+        'name' => (string)$r['name'],
+        'description' => (string)$r['description'],
+        'is_secret' => (int)$r['is_secret'] === 1,
+        'sort_order' => (int)$r['sort_order'],
+        'created_by' => ts_nullable_int($r['created_by']),
+        'part_count' => (int)$r['part_count'],
+        'created_at' => (string)$r['created_at'],
+        'updated_at' => (string)$r['updated_at'],
+    );
+}
+
+function ts_to_part($r)
+{
+    return array(
+        'id' => (int)$r['id'],
+        'project_id' => (int)$r['project_id'],
+        'name' => (string)$r['name'],
+        'description' => (string)$r['description'],
+        'pos_x' => (int)$r['pos_x'],
+        'pos_y' => (int)$r['pos_y'],
+        'sort_order' => (int)$r['sort_order'],
+        'created_at' => (string)$r['created_at'],
+        'updated_at' => (string)$r['updated_at'],
+    );
+}
+
+function ts_to_edge($r)
+{
+    return array(
+        'id' => (int)$r['id'],
+        'project_id' => (int)$r['project_id'],
+        'from_part_id' => (int)$r['from_part_id'],
+        'to_part_id' => (int)$r['to_part_id'],
+        'created_at' => (string)$r['created_at'],
+    );
+}
+
+function ts_to_part_team($r)
+{
+    return array(
+        'part_id' => (int)$r['part_id'],
+        'team_id' => (int)$r['team_id'],
+        'status' => (string)$r['status'],
+        'updated_by' => ts_nullable_int($r['updated_by']),
+        'updated_at' => (string)$r['updated_at'],
+        'created_at' => (string)$r['created_at'],
+    );
+}
+
+function ts_to_team_brief($r)
+{
+    return array(
+        'id' => (int)$r['id'],
+        'department_id' => (int)$r['department_id'],
+        'name' => (string)$r['name'],
+        'leader_user_id' => ts_nullable_int($r['leader_user_id']),
+        'leader_name' => $r['leader_name'] === null ? null : (string)$r['leader_name'],
+        'sort_order' => (int)$r['sort_order'],
+    );
+}
+
+function ts_list_department_briefs()
+{
+    return array_map('ts_to_department_brief', ts_all('SELECT id, name, sort_order FROM departments ORDER BY sort_order ASC, id ASC'));
+}
+
+function ts_list_team_briefs()
+{
+    return array_map('ts_to_team_brief', ts_all('SELECT t.id, t.department_id, t.name, t.leader_user_id, u.name AS leader_name, t.sort_order
+      FROM teams t JOIN departments d ON d.id = t.department_id LEFT JOIN users u ON u.id = t.leader_user_id
+      ORDER BY d.sort_order ASC, d.id ASC, t.sort_order ASC, t.id ASC'));
+}
+
+function ts_load_project_row($id)
+{
+    return ts_get(TS_PROJECT_SELECT . ' WHERE p.id = ?', array($id));
+}
+
+// 비밀모드 열람 판정 (5.1)
+function ts_can_view_project($userRow, $project)
+{
+    return (int)$project['is_secret'] === 0
+        || (int)$userRow['is_admin'] === 1
+        || (int)$userRow['department_id'] === (int)$project['department_id'];
+}
+
+// 프로젝트가 없거나 열람 불가면 구분 없이 404 project_not_found
+function ts_load_visible_project($ctx, $projectId)
+{
+    $r = ts_load_project_row($projectId);
+    if ($r === null || !ts_can_view_project($ctx['userRow'], $r)) {
+        ts_fail('project_not_found', 'project_id');
+    }
+    return $r;
+}
+
+// 파트가 그 프로젝트 소속이 아니면 해당 필드의 404 not_found
+function ts_require_part_in_project($projectId, $partId, $field)
+{
+    $r = ts_get(TS_PART_SELECT . ' WHERE id = ? AND project_id = ?', array($partId, $projectId));
+    if ($r === null) {
+        ts_fail('not_found', $field);
+    }
+    return $r;
+}
+
+function ts_require_team_exists($teamId)
+{
+    if (ts_get('SELECT id FROM teams WHERE id = ?', array($teamId)) === null) {
+        ts_fail('not_found', 'team_id');
+    }
+}
+
+function ts_load_part_team_row($partId, $teamId)
+{
+    return ts_get(TS_PART_TEAM_SELECT . ' WHERE part_id = ? AND team_id = ?', array($partId, $teamId));
+}
+
+function ts_touch_project($projectId, $now)
+{
+    ts_run('UPDATE projects SET updated_at = ? WHERE id = ?', array($now, $projectId));
+}
+
+// to_part_id 에서 BFS 로 from_part_id 에 도달하면 순환 (5.5, 프론트 wouldCreateCycle 과 동일 판정)
+function ts_edge_would_create_cycle($projectId, $fromPartId, $toPartId)
+{
+    if ($fromPartId === $toPartId) {
+        return true;
+    }
+    $adjacency = array();
+    foreach (ts_all('SELECT from_part_id, to_part_id FROM part_edges WHERE project_id = ?', array($projectId)) as $e) {
+        $from = (int)$e['from_part_id'];
+        if (!isset($adjacency[$from])) {
+            $adjacency[$from] = array();
+        }
+        $adjacency[$from][] = (int)$e['to_part_id'];
+    }
+    $visited = array($toPartId => true);
+    $queue = array($toPartId);
+    for ($i = 0; $i < count($queue); $i++) {
+        $current = $queue[$i];
+        if ($current === $fromPartId) {
+            return true;
+        }
+        if (!isset($adjacency[$current])) {
+            continue;
+        }
+        foreach ($adjacency[$current] as $next) {
+            if (!isset($visited[$next])) {
+                $visited[$next] = true;
+                $queue[] = $next;
+            }
+        }
+    }
+    return false;
+}
+
+// ---------------------------------------------------------------------------
 // 입력 검증 (4.1, 2.3)
 // ---------------------------------------------------------------------------
 function ts_has($body, $key)
@@ -511,6 +747,51 @@ function ts_require_flag($body, $field)
         return 0;
     }
     ts_fail('validation_error', $field);
+}
+
+function ts_require_description($body, $field = 'description')
+{
+    $v = array_key_exists($field, $body) ? $body[$field] : null;
+    if (!is_string($v)) {
+        ts_fail('validation_error', $field);
+    }
+    $t = trim($v);
+    $len = ts_code_point_length($t);
+    if ($len < 0 || $len > TS_MAX_DESCRIPTION_LENGTH) {
+        ts_fail('validation_error', $field);
+    }
+    return $t;
+}
+
+function ts_require_pos($body, $field)
+{
+    $v = array_key_exists($field, $body) ? $body[$field] : null;
+    if (!is_int($v) || $v < 0 || $v > TS_MAX_POS) {
+        ts_fail('validation_error', $field);
+    }
+    return $v;
+}
+
+function ts_require_status($body, $field = 'status')
+{
+    $v = array_key_exists($field, $body) ? $body[$field] : null;
+    if (!is_string($v) || !in_array($v, $GLOBALS['TS_PART_STATUSES'], true)) {
+        ts_fail('validation_error', $field);
+    }
+    return $v;
+}
+
+// GET 쿼리스트링 id (5.1): ^[1-9][0-9]{0,9}$ 이고 2147483647 이하 (32비트 정수 넘침 방지를 위해 문자열로 비교)
+function ts_require_query_id($field)
+{
+    $v = isset($_GET[$field]) ? $_GET[$field] : null;
+    if (!is_string($v) || !preg_match('/^[1-9][0-9]{0,9}$/D', $v)) {
+        ts_fail('validation_error', $field);
+    }
+    if (strlen($v) === 10 && strcmp($v, '2147483647') > 0) {
+        ts_fail('validation_error', $field);
+    }
+    return (int)$v;
 }
 
 function ts_require_pin_format($body, $field)
@@ -736,6 +1017,7 @@ function ts_action_team_delete($body, $ctx)
         if (ts_get('SELECT id FROM teams WHERE id = ?', array($teamId)) === null) {
             ts_fail('not_found', 'team_id');
         }
+        ts_run('DELETE FROM part_teams WHERE team_id = ?', array($teamId));
         ts_run('DELETE FROM team_members WHERE team_id = ?', array($teamId));
         ts_run('DELETE FROM teams WHERE id = ?', array($teamId));
     });
@@ -854,10 +1136,16 @@ function ts_action_department_delete($body, $ctx)
         }
         $u = ts_get('SELECT COUNT(*) AS c FROM users WHERE department_id = ?', array($departmentId));
         $t = ts_get('SELECT COUNT(*) AS c FROM teams WHERE department_id = ?', array($departmentId));
+        $p = ts_get('SELECT COUNT(*) AS c FROM projects WHERE department_id = ?', array($departmentId));
         $userCount = (int)$u['c'];
         $teamCount = (int)$t['c'];
-        if ($userCount > 0 || $teamCount > 0) {
-            ts_fail('department_not_empty', null, array('user_count' => $userCount, 'team_count' => $teamCount));
+        $projectCount = (int)$p['c'];
+        if ($userCount > 0 || $teamCount > 0 || $projectCount > 0) {
+            ts_fail('department_not_empty', null, array(
+                'user_count' => $userCount,
+                'team_count' => $teamCount,
+                'project_count' => $projectCount,
+            ));
         }
         ts_run('DELETE FROM departments WHERE id = ?', array($departmentId));
     });
@@ -1023,12 +1311,340 @@ function ts_action_user_delete($body, $ctx)
             ts_run('UPDATE teams SET updated_at = ? WHERE id = ?', array($now, $tid));
         }
         ts_run('DELETE FROM sessions WHERE user_id = ?', array($userId));
+        ts_run('UPDATE projects SET created_by = NULL WHERE created_by = ?', array($userId));
+        ts_run('UPDATE part_teams SET updated_by = NULL WHERE updated_by = ?', array($userId));
         ts_run('DELETE FROM users WHERE id = ?', array($userId));
     });
     return array();
 }
 
-// action 정의: 18개 (dev-server.mjs와 동일 이름·메서드·권한)
+// ---------------------------------------------------------------------------
+// 프로젝트 / 파트 / 흐름 연결 / 파트↔팀 action (5.4, 5.5)
+// ---------------------------------------------------------------------------
+function ts_action_projects($body, $ctx)
+{
+    $rows = ts_all(
+        TS_PROJECT_SELECT . ' WHERE p.is_secret = 0 OR ? = 1 OR p.department_id = ?
+    ORDER BY d.sort_order ASC, d.id ASC, p.sort_order ASC, p.id ASC',
+        array((int)$ctx['userRow']['is_admin'], (int)$ctx['userRow']['department_id'])
+    );
+    return array('departments' => ts_list_department_briefs(), 'projects' => array_map('ts_to_project', $rows));
+}
+
+function ts_action_project_detail($body, $ctx)
+{
+    $projectId = ts_require_query_id('project_id');
+    $project = ts_load_visible_project($ctx, $projectId);
+    return array(
+        'project' => ts_to_project($project),
+        'parts' => array_map('ts_to_part', ts_all(TS_PART_SELECT . ' WHERE project_id = ? ORDER BY sort_order ASC, id ASC', array($projectId))),
+        'edges' => array_map('ts_to_edge', ts_all(TS_EDGE_SELECT . ' WHERE project_id = ? ORDER BY id ASC', array($projectId))),
+        'part_teams' => array_map('ts_to_part_team', ts_all(
+            TS_PART_TEAM_SELECT . ' WHERE part_id IN (SELECT id FROM parts WHERE project_id = ?) ORDER BY part_id ASC, created_at ASC, team_id ASC',
+            array($projectId)
+        )),
+        'teams' => ts_list_team_briefs(),
+        'departments' => ts_list_department_briefs(),
+    );
+}
+
+function ts_action_project_create($body, $ctx)
+{
+    $departmentId = ts_require_id($body, 'department_id');
+    $name = ts_require_name($body);
+    $description = ts_has($body, 'description') ? ts_require_description($body) : '';
+    $isSecret = ts_has($body, 'is_secret') ? ts_require_flag($body, 'is_secret') : 0;
+    $projectId = ts_tx(function () use ($ctx, $departmentId, $name, $description, $isSecret) {
+        if (ts_get('SELECT id FROM departments WHERE id = ?', array($departmentId)) === null) {
+            ts_fail('not_found', 'department_id');
+        }
+        // 비관리자가 타 부서에 비밀 프로젝트를 만들면 본인이 못 보는 상태가 되므로 금지
+        if ($isSecret === 1 && (int)$ctx['userRow']['is_admin'] !== 1 && $departmentId !== (int)$ctx['userRow']['department_id']) {
+            ts_fail('forbidden');
+        }
+        if (ts_get('SELECT id FROM projects WHERE department_id = ? AND name = ?', array($departmentId, $name)) !== null) {
+            ts_fail('duplicate_name', 'name');
+        }
+        $r = ts_get('SELECT COALESCE(MAX(sort_order), 0) + 1 AS n FROM projects WHERE department_id = ?', array($departmentId));
+        $now = ts_now();
+        ts_run(
+            'INSERT INTO projects (department_id, name, description, is_secret, sort_order, created_by, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
+            array($departmentId, $name, $description, $isSecret, (int)$r['n'], $ctx['userId'], $now, $now)
+        );
+        return ts_last_id();
+    });
+    return array('project' => ts_to_project(ts_load_project_row($projectId)));
+}
+
+function ts_action_project_update($body, $ctx)
+{
+    $projectId = ts_require_id($body, 'project_id');
+    $hasName = ts_has($body, 'name');
+    $name = $hasName ? ts_require_name($body) : null;
+    $hasDescription = ts_has($body, 'description');
+    $description = $hasDescription ? ts_require_description($body) : null;
+    $hasSecret = ts_has($body, 'is_secret');
+    $isSecret = $hasSecret ? ts_require_flag($body, 'is_secret') : null;
+    ts_tx(function () use ($ctx, $projectId, $hasName, $name, $hasDescription, $description, $hasSecret, $isSecret) {
+        $project = ts_load_visible_project($ctx, $projectId);
+        if (!$hasName && !$hasDescription && !$hasSecret) {
+            return;
+        }
+        $departmentId = (int)$project['department_id'];
+        if ($hasSecret && $isSecret === 1 && (int)$ctx['userRow']['is_admin'] !== 1 && $departmentId !== (int)$ctx['userRow']['department_id']) {
+            ts_fail('forbidden');
+        }
+        if ($hasName && ts_get('SELECT id FROM projects WHERE department_id = ? AND name = ? AND id <> ?', array($departmentId, $name, $projectId)) !== null) {
+            ts_fail('duplicate_name', 'name');
+        }
+        ts_run(
+            'UPDATE projects SET name = ?, description = ?, is_secret = ?, updated_at = ? WHERE id = ?',
+            array(
+                $hasName ? $name : (string)$project['name'],
+                $hasDescription ? $description : (string)$project['description'],
+                $hasSecret ? $isSecret : (int)$project['is_secret'],
+                ts_now(),
+                $projectId,
+            )
+        );
+    });
+    return array('project' => ts_to_project(ts_load_project_row($projectId)));
+}
+
+function ts_action_project_delete($body, $ctx)
+{
+    $projectId = ts_require_id($body, 'project_id');
+    ts_tx(function () use ($ctx, $projectId) {
+        ts_load_visible_project($ctx, $projectId);
+        ts_run('DELETE FROM part_teams WHERE part_id IN (SELECT id FROM parts WHERE project_id = ?)', array($projectId));
+        ts_run('DELETE FROM part_edges WHERE project_id = ?', array($projectId));
+        ts_run('DELETE FROM parts WHERE project_id = ?', array($projectId));
+        ts_run('DELETE FROM projects WHERE id = ?', array($projectId));
+    });
+    return array();
+}
+
+function ts_action_part_create($body, $ctx)
+{
+    $projectId = ts_require_id($body, 'project_id');
+    $name = ts_require_name($body);
+    $description = ts_has($body, 'description') ? ts_require_description($body) : '';
+    $posX = ts_has($body, 'pos_x') ? ts_require_pos($body, 'pos_x') : 0;
+    $posY = ts_has($body, 'pos_y') ? ts_require_pos($body, 'pos_y') : 0;
+    $partId = ts_tx(function () use ($ctx, $projectId, $name, $description, $posX, $posY) {
+        ts_load_visible_project($ctx, $projectId);
+        $r = ts_get('SELECT COALESCE(MAX(sort_order), 0) + 1 AS n FROM parts WHERE project_id = ?', array($projectId));
+        $now = ts_now();
+        ts_run(
+            'INSERT INTO parts (project_id, name, description, pos_x, pos_y, sort_order, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
+            array($projectId, $name, $description, $posX, $posY, (int)$r['n'], $now, $now)
+        );
+        $id = ts_last_id();
+        ts_touch_project($projectId, $now);
+        return $id;
+    });
+    return array('part' => ts_to_part(ts_require_part_in_project($projectId, $partId, 'part_id')));
+}
+
+function ts_action_part_update($body, $ctx)
+{
+    $projectId = ts_require_id($body, 'project_id');
+    $partId = ts_require_id($body, 'part_id');
+    $hasName = ts_has($body, 'name');
+    $name = $hasName ? ts_require_name($body) : null;
+    $hasDescription = ts_has($body, 'description');
+    $description = $hasDescription ? ts_require_description($body) : null;
+    $hasPosX = ts_has($body, 'pos_x');
+    $posX = $hasPosX ? ts_require_pos($body, 'pos_x') : null;
+    $hasPosY = ts_has($body, 'pos_y');
+    $posY = $hasPosY ? ts_require_pos($body, 'pos_y') : null;
+    ts_tx(function () use ($ctx, $projectId, $partId, $hasName, $name, $hasDescription, $description, $hasPosX, $posX, $hasPosY, $posY) {
+        ts_load_visible_project($ctx, $projectId);
+        $part = ts_require_part_in_project($projectId, $partId, 'part_id');
+        $newName = $hasName ? $name : (string)$part['name'];
+        $newDescription = $hasDescription ? $description : (string)$part['description'];
+        $newPosX = $hasPosX ? $posX : (int)$part['pos_x'];
+        $newPosY = $hasPosY ? $posY : (int)$part['pos_y'];
+        // 실제로 바뀐 값이 없으면 쓰지 않는다(프로젝트 updated_at 도 그대로)
+        if ($newName === (string)$part['name']
+            && $newDescription === (string)$part['description']
+            && $newPosX === (int)$part['pos_x']
+            && $newPosY === (int)$part['pos_y']
+        ) {
+            return;
+        }
+        $now = ts_now();
+        ts_run(
+            'UPDATE parts SET name = ?, description = ?, pos_x = ?, pos_y = ?, updated_at = ? WHERE id = ?',
+            array($newName, $newDescription, $newPosX, $newPosY, $now, $partId)
+        );
+        ts_touch_project($projectId, $now);
+    });
+    return array('part' => ts_to_part(ts_require_part_in_project($projectId, $partId, 'part_id')));
+}
+
+function ts_action_part_delete($body, $ctx)
+{
+    $projectId = ts_require_id($body, 'project_id');
+    $partId = ts_require_id($body, 'part_id');
+    ts_tx(function () use ($ctx, $projectId, $partId) {
+        ts_load_visible_project($ctx, $projectId);
+        ts_require_part_in_project($projectId, $partId, 'part_id');
+        ts_run('DELETE FROM part_teams WHERE part_id = ?', array($partId));
+        ts_run('DELETE FROM part_edges WHERE from_part_id = ? OR to_part_id = ?', array($partId, $partId));
+        ts_run('DELETE FROM parts WHERE id = ?', array($partId));
+        ts_touch_project($projectId, ts_now());
+    });
+    return array();
+}
+
+function ts_action_edge_create($body, $ctx)
+{
+    $projectId = ts_require_id($body, 'project_id');
+    $fromPartId = ts_require_id($body, 'from_part_id');
+    $toPartId = ts_require_id($body, 'to_part_id');
+    return ts_tx(function () use ($ctx, $projectId, $fromPartId, $toPartId) {
+        ts_load_visible_project($ctx, $projectId);
+        ts_require_part_in_project($projectId, $fromPartId, 'from_part_id');
+        ts_require_part_in_project($projectId, $toPartId, 'to_part_id');
+        if ($fromPartId === $toPartId) {
+            ts_fail('edge_cycle', 'to_part_id');
+        }
+        $existing = ts_get(TS_EDGE_SELECT . ' WHERE from_part_id = ? AND to_part_id = ?', array($fromPartId, $toPartId));
+        if ($existing !== null) {
+            return array('edge' => ts_to_edge($existing), 'created' => false);
+        }
+        if (ts_edge_would_create_cycle($projectId, $fromPartId, $toPartId)) {
+            ts_fail('edge_cycle', 'to_part_id');
+        }
+        $now = ts_now();
+        ts_run(
+            'INSERT INTO part_edges (project_id, from_part_id, to_part_id, created_at) VALUES (?, ?, ?, ?)',
+            array($projectId, $fromPartId, $toPartId, $now)
+        );
+        $edgeId = ts_last_id();
+        ts_touch_project($projectId, $now);
+        return array('edge' => ts_to_edge(ts_get(TS_EDGE_SELECT . ' WHERE id = ?', array($edgeId))), 'created' => true);
+    });
+}
+
+function ts_action_edge_delete($body, $ctx)
+{
+    $projectId = ts_require_id($body, 'project_id');
+    $edgeId = ts_require_id($body, 'edge_id');
+    ts_tx(function () use ($ctx, $projectId, $edgeId) {
+        ts_load_visible_project($ctx, $projectId);
+        if (ts_get('SELECT id FROM part_edges WHERE id = ? AND project_id = ?', array($edgeId, $projectId)) === null) {
+            ts_fail('not_found', 'edge_id');
+        }
+        ts_run('DELETE FROM part_edges WHERE id = ?', array($edgeId));
+        ts_touch_project($projectId, ts_now());
+    });
+    return array();
+}
+
+function ts_action_part_team_add($body, $ctx)
+{
+    $projectId = ts_require_id($body, 'project_id');
+    $partId = ts_require_id($body, 'part_id');
+    $teamId = ts_require_id($body, 'team_id');
+    $added = ts_tx(function () use ($ctx, $projectId, $partId, $teamId) {
+        ts_load_visible_project($ctx, $projectId);
+        ts_require_part_in_project($projectId, $partId, 'part_id');
+        ts_require_team_exists($teamId);
+        $now = ts_now();
+        $changes = ts_run(
+            "INSERT OR IGNORE INTO part_teams (part_id, team_id, status, updated_by, updated_at, created_at) VALUES (?, ?, 'not_started', ?, ?, ?)",
+            array($partId, $teamId, $ctx['userId'], $now, $now)
+        );
+        if ($changes > 0) {
+            ts_touch_project($projectId, $now);
+        }
+        return $changes > 0;
+    });
+    return array('part_team' => ts_to_part_team(ts_load_part_team_row($partId, $teamId)), 'added' => $added);
+}
+
+function ts_action_part_team_remove($body, $ctx)
+{
+    $projectId = ts_require_id($body, 'project_id');
+    $partId = ts_require_id($body, 'part_id');
+    $teamId = ts_require_id($body, 'team_id');
+    $removed = ts_tx(function () use ($ctx, $projectId, $partId, $teamId) {
+        ts_load_visible_project($ctx, $projectId);
+        ts_require_part_in_project($projectId, $partId, 'part_id');
+        ts_require_team_exists($teamId);
+        $changes = ts_run('DELETE FROM part_teams WHERE part_id = ? AND team_id = ?', array($partId, $teamId));
+        if ($changes > 0) {
+            ts_touch_project($projectId, ts_now());
+        }
+        return $changes > 0;
+    });
+    return array('removed' => $removed);
+}
+
+function ts_action_part_team_move($body, $ctx)
+{
+    $projectId = ts_require_id($body, 'project_id');
+    $fromPartId = ts_require_id($body, 'from_part_id');
+    $toPartId = ts_require_id($body, 'to_part_id');
+    $teamId = ts_require_id($body, 'team_id');
+    if ($fromPartId === $toPartId) {
+        ts_fail('validation_error', 'to_part_id');
+    }
+    $merged = ts_tx(function () use ($ctx, $projectId, $fromPartId, $toPartId, $teamId) {
+        ts_load_visible_project($ctx, $projectId);
+        ts_require_part_in_project($projectId, $fromPartId, 'from_part_id');
+        ts_require_part_in_project($projectId, $toPartId, 'to_part_id');
+        ts_require_team_exists($teamId);
+        if (ts_load_part_team_row($fromPartId, $teamId) === null) {
+            ts_fail('not_found', 'team_id');
+        }
+        if (ts_load_part_team_row($toPartId, $teamId) !== null) {
+            // 대상 파트에 이미 같은 팀이 있으면 원본만 정리하고 대상 행(상태 포함)은 유지
+            ts_run('DELETE FROM part_teams WHERE part_id = ? AND team_id = ?', array($fromPartId, $teamId));
+            $isMerged = true;
+        } else {
+            // 원본 행의 status·updated_by·updated_at·created_at 을 그대로 보존하고 파트만 옮긴다
+            ts_run('UPDATE part_teams SET part_id = ? WHERE part_id = ? AND team_id = ?', array($toPartId, $fromPartId, $teamId));
+            $isMerged = false;
+        }
+        ts_touch_project($projectId, ts_now());
+        return $isMerged;
+    });
+    return array('part_team' => ts_to_part_team(ts_load_part_team_row($toPartId, $teamId)), 'merged' => $merged);
+}
+
+function ts_action_part_team_status($body, $ctx)
+{
+    $projectId = ts_require_id($body, 'project_id');
+    $partId = ts_require_id($body, 'part_id');
+    $teamId = ts_require_id($body, 'team_id');
+    $status = ts_require_status($body);
+    ts_tx(function () use ($ctx, $projectId, $partId, $teamId, $status) {
+        // 비밀모드 판정이 팀장 판정보다 먼저
+        ts_load_visible_project($ctx, $projectId);
+        ts_require_part_in_project($projectId, $partId, 'part_id');
+        if (ts_load_part_team_row($partId, $teamId) === null) {
+            ts_fail('not_found', 'team_id');
+        }
+        // 팀장 또는 관리자만 상태 변경 가능 (can_project_edit 보유 여부와 무관)
+        $team = ts_get('SELECT leader_user_id FROM teams WHERE id = ?', array($teamId));
+        $isLeader = $team !== null && $team['leader_user_id'] !== null && (int)$team['leader_user_id'] === $ctx['userId'];
+        if ((int)$ctx['userRow']['is_admin'] !== 1 && !$isLeader) {
+            ts_fail('forbidden');
+        }
+        $now = ts_now();
+        ts_run(
+            'UPDATE part_teams SET status = ?, updated_by = ?, updated_at = ? WHERE part_id = ? AND team_id = ?',
+            array($status, $ctx['userId'], $now, $partId, $teamId)
+        );
+        ts_touch_project($projectId, $now);
+    });
+    return array('part_team' => ts_to_part_team(ts_load_part_team_row($partId, $teamId)));
+}
+
+// action 정의: 32개 (dev-server.mjs와 동일 이름·메서드·권한)
 // auth: 'public' | 'login', perm: 판정할 사용자 플래그(없으면 로그인만)
 $GLOBALS['TS_ACTIONS'] = array(
     'login_users' => array('method' => 'GET', 'auth' => 'public', 'perm' => null, 'handler' => 'ts_action_login_users'),
@@ -1049,6 +1665,20 @@ $GLOBALS['TS_ACTIONS'] = array(
     'user_create' => array('method' => 'POST', 'auth' => 'login', 'perm' => 'is_admin', 'handler' => 'ts_action_user_create'),
     'user_update' => array('method' => 'POST', 'auth' => 'login', 'perm' => 'is_admin', 'handler' => 'ts_action_user_update'),
     'user_delete' => array('method' => 'POST', 'auth' => 'login', 'perm' => 'is_admin', 'handler' => 'ts_action_user_delete'),
+    'projects' => array('method' => 'GET', 'auth' => 'login', 'perm' => null, 'handler' => 'ts_action_projects'),
+    'project_detail' => array('method' => 'GET', 'auth' => 'login', 'perm' => null, 'handler' => 'ts_action_project_detail'),
+    'project_create' => array('method' => 'POST', 'auth' => 'login', 'perm' => 'can_project_create', 'handler' => 'ts_action_project_create'),
+    'project_update' => array('method' => 'POST', 'auth' => 'login', 'perm' => 'can_project_edit', 'handler' => 'ts_action_project_update'),
+    'project_delete' => array('method' => 'POST', 'auth' => 'login', 'perm' => 'can_project_delete', 'handler' => 'ts_action_project_delete'),
+    'part_create' => array('method' => 'POST', 'auth' => 'login', 'perm' => 'can_project_edit', 'handler' => 'ts_action_part_create'),
+    'part_update' => array('method' => 'POST', 'auth' => 'login', 'perm' => 'can_project_edit', 'handler' => 'ts_action_part_update'),
+    'part_delete' => array('method' => 'POST', 'auth' => 'login', 'perm' => 'can_project_edit', 'handler' => 'ts_action_part_delete'),
+    'edge_create' => array('method' => 'POST', 'auth' => 'login', 'perm' => 'can_project_edit', 'handler' => 'ts_action_edge_create'),
+    'edge_delete' => array('method' => 'POST', 'auth' => 'login', 'perm' => 'can_project_edit', 'handler' => 'ts_action_edge_delete'),
+    'part_team_add' => array('method' => 'POST', 'auth' => 'login', 'perm' => 'can_project_edit', 'handler' => 'ts_action_part_team_add'),
+    'part_team_remove' => array('method' => 'POST', 'auth' => 'login', 'perm' => 'can_project_edit', 'handler' => 'ts_action_part_team_remove'),
+    'part_team_move' => array('method' => 'POST', 'auth' => 'login', 'perm' => 'can_project_edit', 'handler' => 'ts_action_part_team_move'),
+    'part_team_status' => array('method' => 'POST', 'auth' => 'login', 'perm' => null, 'handler' => 'ts_action_part_team_status'),
 );
 
 // ---------------------------------------------------------------------------

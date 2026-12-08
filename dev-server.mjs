@@ -26,6 +26,9 @@ const PBKDF2_ITERATIONS = 60000;
 const MAX_BODY_BYTES = 1048576; // 1 MiB
 const MAX_INT = 2147483647; // 32비트 PHP의 PHP_INT_MAX와 동일한 id·정수 상한
 const MAX_LOGIN_PIN_LENGTH = 32;
+const MAX_DESCRIPTION_LENGTH = 500;
+const MAX_POS = 20000; // 파트 좌표 상한(정수 픽셀)
+const PART_STATUSES = ['not_started', 'in_progress', 'paused', 'done'];
 // 존재하지 않는 사용자 로그인 시에도 해시 계산 시간을 맞추기 위한 더미 해시(3.1 테스트 벡터)
 const DUMMY_PIN_HASH = 'pbkdf2_sha256$60000$dGFza3N0YXR1cy1zYWx0IQ==$tuz23KBg3HIHcyWA7vjrXWWmcxKkL6IYy3odnsDuMU4=';
 
@@ -50,9 +53,11 @@ const ERRORS = {
   'forbidden': [403, '권한이 없습니다.'],
   'unknown_action': [404, '알 수 없는 요청입니다.'],
   'not_found': [404, '대상을 찾을 수 없습니다.'],
+  'project_not_found': [404, '프로젝트를 찾을 수 없습니다.'],
   'method_not_allowed': [405, '허용되지 않는 요청 방식입니다.'],
   'duplicate_name': [409, '같은 이름이 이미 있습니다.'],
-  'department_not_empty': [409, '소속 사용자나 팀이 있어 삭제할 수 없습니다.'],
+  'department_not_empty': [409, '소속 사용자·팀·프로젝트가 있어 삭제할 수 없습니다.'],
+  'edge_cycle': [409, '작업 흐름이 순환하도록 연결할 수 없습니다.'],
   'last_admin': [409, '마지막 관리자는 삭제하거나 관리자 권한을 해제할 수 없습니다.'],
   'cannot_delete_self': [409, '자기 자신은 삭제할 수 없습니다.'],
   'server_error': [500, '서버 오류가 발생했습니다.'],
@@ -112,6 +117,56 @@ CREATE TABLE IF NOT EXISTS team_members (
   PRIMARY KEY (team_id, user_id)
 );
 CREATE INDEX IF NOT EXISTS idx_team_members_user ON team_members(user_id);
+
+CREATE TABLE IF NOT EXISTS projects (
+  id             INTEGER PRIMARY KEY AUTOINCREMENT,
+  department_id  INTEGER NOT NULL REFERENCES departments(id) ON DELETE RESTRICT,
+  name           TEXT    NOT NULL,
+  description    TEXT    NOT NULL DEFAULT '',
+  is_secret      INTEGER NOT NULL DEFAULT 0 CHECK (is_secret IN (0,1)),
+  sort_order     INTEGER NOT NULL DEFAULT 0,
+  created_by     INTEGER NULL REFERENCES users(id) ON DELETE SET NULL,
+  created_at     TEXT    NOT NULL,
+  updated_at     TEXT    NOT NULL,
+  UNIQUE (department_id, name)
+);
+CREATE INDEX IF NOT EXISTS idx_projects_department ON projects(department_id);
+
+CREATE TABLE IF NOT EXISTS parts (
+  id           INTEGER PRIMARY KEY AUTOINCREMENT,
+  project_id   INTEGER NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+  name         TEXT    NOT NULL,
+  description  TEXT    NOT NULL DEFAULT '',
+  pos_x        INTEGER NOT NULL DEFAULT 0,
+  pos_y        INTEGER NOT NULL DEFAULT 0,
+  sort_order   INTEGER NOT NULL DEFAULT 0,
+  created_at   TEXT    NOT NULL,
+  updated_at   TEXT    NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_parts_project ON parts(project_id);
+
+CREATE TABLE IF NOT EXISTS part_edges (
+  id            INTEGER PRIMARY KEY AUTOINCREMENT,
+  project_id    INTEGER NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+  from_part_id  INTEGER NOT NULL REFERENCES parts(id) ON DELETE CASCADE,
+  to_part_id    INTEGER NOT NULL REFERENCES parts(id) ON DELETE CASCADE,
+  created_at    TEXT    NOT NULL,
+  UNIQUE (from_part_id, to_part_id),
+  CHECK (from_part_id <> to_part_id)
+);
+CREATE INDEX IF NOT EXISTS idx_part_edges_project ON part_edges(project_id);
+CREATE INDEX IF NOT EXISTS idx_part_edges_to ON part_edges(to_part_id);
+
+CREATE TABLE IF NOT EXISTS part_teams (
+  part_id     INTEGER NOT NULL REFERENCES parts(id) ON DELETE CASCADE,
+  team_id     INTEGER NOT NULL REFERENCES teams(id) ON DELETE CASCADE,
+  status      TEXT    NOT NULL DEFAULT 'not_started' CHECK (status IN ('not_started','in_progress','paused','done')),
+  updated_by  INTEGER NULL REFERENCES users(id) ON DELETE SET NULL,
+  updated_at  TEXT    NOT NULL,
+  created_at  TEXT    NOT NULL,
+  PRIMARY KEY (part_id, team_id)
+);
+CREATE INDEX IF NOT EXISTS idx_part_teams_team ON part_teams(team_id);
 `;
 
 // ---------------------------------------------------------------------------
@@ -374,6 +429,158 @@ function countOtherAdmins(userId) {
 }
 
 // ---------------------------------------------------------------------------
+// 프로젝트 / 파트 / 흐름 연결 / 파트↔팀 조회·직렬화 (5.3)
+// ---------------------------------------------------------------------------
+const PROJECT_SELECT = `SELECT p.id, p.department_id, d.name AS department_name, p.name, p.description,
+  p.is_secret, p.sort_order, p.created_by,
+  (SELECT COUNT(*) FROM parts WHERE project_id = p.id) AS part_count,
+  p.created_at, p.updated_at
+  FROM projects p JOIN departments d ON d.id = p.department_id`;
+
+const PART_SELECT = 'SELECT id, project_id, name, description, pos_x, pos_y, sort_order, created_at, updated_at FROM parts';
+const EDGE_SELECT = 'SELECT id, project_id, from_part_id, to_part_id, created_at FROM part_edges';
+const PART_TEAM_SELECT = 'SELECT part_id, team_id, status, updated_by, updated_at, created_at FROM part_teams';
+
+function nullableInt(v) {
+  return v === null || v === undefined ? null : Number(v);
+}
+
+function toProject(r) {
+  return {
+    id: Number(r.id),
+    department_id: Number(r.department_id),
+    department_name: r.department_name,
+    name: r.name,
+    description: r.description,
+    is_secret: Number(r.is_secret) === 1,
+    sort_order: Number(r.sort_order),
+    created_by: nullableInt(r.created_by),
+    part_count: Number(r.part_count),
+    created_at: r.created_at,
+    updated_at: r.updated_at,
+  };
+}
+
+function toPart(r) {
+  return {
+    id: Number(r.id),
+    project_id: Number(r.project_id),
+    name: r.name,
+    description: r.description,
+    pos_x: Number(r.pos_x),
+    pos_y: Number(r.pos_y),
+    sort_order: Number(r.sort_order),
+    created_at: r.created_at,
+    updated_at: r.updated_at,
+  };
+}
+
+function toEdge(r) {
+  return {
+    id: Number(r.id),
+    project_id: Number(r.project_id),
+    from_part_id: Number(r.from_part_id),
+    to_part_id: Number(r.to_part_id),
+    created_at: r.created_at,
+  };
+}
+
+function toPartTeam(r) {
+  return {
+    part_id: Number(r.part_id),
+    team_id: Number(r.team_id),
+    status: r.status,
+    updated_by: nullableInt(r.updated_by),
+    updated_at: r.updated_at,
+    created_at: r.created_at,
+  };
+}
+
+function toTeamBrief(r) {
+  return {
+    id: Number(r.id),
+    department_id: Number(r.department_id),
+    name: r.name,
+    leader_user_id: nullableInt(r.leader_user_id),
+    leader_name: r.leader_name === null || r.leader_name === undefined ? null : r.leader_name,
+    sort_order: Number(r.sort_order),
+  };
+}
+
+function listDepartmentBriefs() {
+  return all('SELECT id, name, sort_order FROM departments ORDER BY sort_order ASC, id ASC').map(toDepartmentBrief);
+}
+
+function listTeamBriefs() {
+  return all(`SELECT t.id, t.department_id, t.name, t.leader_user_id, u.name AS leader_name, t.sort_order
+    FROM teams t JOIN departments d ON d.id = t.department_id LEFT JOIN users u ON u.id = t.leader_user_id
+    ORDER BY d.sort_order ASC, d.id ASC, t.sort_order ASC, t.id ASC`).map(toTeamBrief);
+}
+
+function loadProjectRow(id) {
+  return get(`${PROJECT_SELECT} WHERE p.id = ?`, id);
+}
+
+// 비밀모드 열람 판정 (5.1)
+function canViewProject(userRow, project) {
+  return (
+    Number(project.is_secret) === 0 ||
+    Number(userRow.is_admin) === 1 ||
+    Number(userRow.department_id) === Number(project.department_id)
+  );
+}
+
+// 프로젝트가 없거나 열람 불가면 구분 없이 404 project_not_found
+function loadVisibleProject(ctx, projectId) {
+  const r = loadProjectRow(projectId);
+  if (!r || !canViewProject(ctx.userRow, r)) fail('project_not_found', 'project_id');
+  return r;
+}
+
+// 파트가 그 프로젝트 소속이 아니면 해당 필드의 404 not_found
+function requirePartInProject(projectId, partId, field) {
+  const r = get(`${PART_SELECT} WHERE id = ? AND project_id = ?`, partId, projectId);
+  if (!r) fail('not_found', field);
+  return r;
+}
+
+function requireTeamExists(teamId) {
+  if (!get('SELECT id FROM teams WHERE id = ?', teamId)) fail('not_found', 'team_id');
+}
+
+function loadPartTeamRow(partId, teamId) {
+  return get(`${PART_TEAM_SELECT} WHERE part_id = ? AND team_id = ?`, partId, teamId);
+}
+
+function touchProject(projectId, now) {
+  run('UPDATE projects SET updated_at = ? WHERE id = ?', now, projectId);
+}
+
+// to_part_id 에서 BFS 로 from_part_id 에 도달하면 순환 (5.5, 프론트 wouldCreateCycle 과 동일 판정)
+function edgeWouldCreateCycle(projectId, fromPartId, toPartId) {
+  if (fromPartId === toPartId) return true;
+  const adjacency = new Map();
+  for (const e of all('SELECT from_part_id, to_part_id FROM part_edges WHERE project_id = ?', projectId)) {
+    const from = Number(e.from_part_id);
+    if (!adjacency.has(from)) adjacency.set(from, []);
+    adjacency.get(from).push(Number(e.to_part_id));
+  }
+  const visited = new Set([toPartId]);
+  const queue = [toPartId];
+  for (let i = 0; i < queue.length; i++) {
+    const current = queue[i];
+    if (current === fromPartId) return true;
+    for (const next of adjacency.get(current) || []) {
+      if (!visited.has(next)) {
+        visited.add(next);
+        queue.push(next);
+      }
+    }
+  }
+  return false;
+}
+
+// ---------------------------------------------------------------------------
 // 입력 검증 (4.1, 2.3)
 // ---------------------------------------------------------------------------
 function has(body, key) {
@@ -404,6 +611,33 @@ function requireFlag(body, field) {
   if (v === true || v === 1) return 1;
   if (v === false || v === 0) return 0;
   fail('validation_error', field);
+}
+
+function requireDescription(body, field = 'description') {
+  const v = body[field];
+  if (typeof v !== 'string') fail('validation_error', field);
+  const t = phpTrim(v);
+  if (codePointLength(t) > MAX_DESCRIPTION_LENGTH) fail('validation_error', field);
+  return t;
+}
+
+function requirePos(body, field) {
+  const v = body[field];
+  if (typeof v !== 'number' || !Number.isInteger(v) || v < 0 || v > MAX_POS) fail('validation_error', field);
+  return v;
+}
+
+function requireStatus(body, field = 'status') {
+  const v = body[field];
+  if (typeof v !== 'string' || !PART_STATUSES.includes(v)) fail('validation_error', field);
+  return v;
+}
+
+// GET 쿼리스트링 id (5.1): ^[1-9][0-9]{0,9}$ 이고 2147483647 이하
+function requireQueryId(ctx, field) {
+  const v = ctx.query.get(field);
+  if (v === null || !/^[1-9][0-9]{0,9}$/.test(v) || Number(v) > MAX_INT) fail('validation_error', field);
+  return Number(v);
 }
 
 function requirePinFormat(body, field) {
@@ -586,6 +820,7 @@ function actionTeamDelete(body) {
   const teamId = requireId(body, 'team_id');
   tx(() => {
     if (!get('SELECT id FROM teams WHERE id = ?', teamId)) fail('not_found', 'team_id');
+    run('DELETE FROM part_teams WHERE team_id = ?', teamId);
     run('DELETE FROM team_members WHERE team_id = ?', teamId);
     run('DELETE FROM teams WHERE id = ?', teamId);
   });
@@ -682,8 +917,13 @@ function actionDepartmentDelete(body) {
     if (!get('SELECT id FROM departments WHERE id = ?', departmentId)) fail('not_found', 'department_id');
     const userCount = Number(get('SELECT COUNT(*) AS c FROM users WHERE department_id = ?', departmentId).c);
     const teamCount = Number(get('SELECT COUNT(*) AS c FROM teams WHERE department_id = ?', departmentId).c);
-    if (userCount > 0 || teamCount > 0) {
-      fail('department_not_empty', undefined, { user_count: userCount, team_count: teamCount });
+    const projectCount = Number(get('SELECT COUNT(*) AS c FROM projects WHERE department_id = ?', departmentId).c);
+    if (userCount > 0 || teamCount > 0 || projectCount > 0) {
+      fail('department_not_empty', undefined, {
+        user_count: userCount,
+        team_count: teamCount,
+        project_count: projectCount,
+      });
     }
     run('DELETE FROM departments WHERE id = ?', departmentId);
   });
@@ -801,12 +1041,348 @@ function actionUserDelete(body, ctx) {
     run('UPDATE teams SET leader_user_id = NULL WHERE leader_user_id = ?', userId);
     for (const tid of teamIds) run('UPDATE teams SET updated_at = ? WHERE id = ?', now, tid);
     run('DELETE FROM sessions WHERE user_id = ?', userId);
+    run('UPDATE projects SET created_by = NULL WHERE created_by = ?', userId);
+    run('UPDATE part_teams SET updated_by = NULL WHERE updated_by = ?', userId);
     run('DELETE FROM users WHERE id = ?', userId);
   });
   return {};
 }
 
-// action 정의: 18개 (index.php와 동일 이름·메서드·권한)
+// ---------------------------------------------------------------------------
+// 프로젝트 / 파트 / 흐름 연결 / 파트↔팀 action (5.4, 5.5)
+// ---------------------------------------------------------------------------
+function actionProjects(body, ctx) {
+  const projects = all(
+    `${PROJECT_SELECT} WHERE p.is_secret = 0 OR ? = 1 OR p.department_id = ?
+    ORDER BY d.sort_order ASC, d.id ASC, p.sort_order ASC, p.id ASC`,
+    Number(ctx.userRow.is_admin),
+    Number(ctx.userRow.department_id),
+  ).map(toProject);
+  return { departments: listDepartmentBriefs(), projects };
+}
+
+function actionProjectDetail(body, ctx) {
+  const projectId = requireQueryId(ctx, 'project_id');
+  const project = loadVisibleProject(ctx, projectId);
+  return {
+    project: toProject(project),
+    parts: all(`${PART_SELECT} WHERE project_id = ? ORDER BY sort_order ASC, id ASC`, projectId).map(toPart),
+    edges: all(`${EDGE_SELECT} WHERE project_id = ? ORDER BY id ASC`, projectId).map(toEdge),
+    part_teams: all(
+      `${PART_TEAM_SELECT} WHERE part_id IN (SELECT id FROM parts WHERE project_id = ?) ORDER BY part_id ASC, created_at ASC, team_id ASC`,
+      projectId,
+    ).map(toPartTeam),
+    teams: listTeamBriefs(),
+    departments: listDepartmentBriefs(),
+  };
+}
+
+function actionProjectCreate(body, ctx) {
+  const departmentId = requireId(body, 'department_id');
+  const name = requireName(body);
+  const description = has(body, 'description') ? requireDescription(body) : '';
+  const isSecret = has(body, 'is_secret') ? requireFlag(body, 'is_secret') : 0;
+  const projectId = tx(() => {
+    if (!get('SELECT id FROM departments WHERE id = ?', departmentId)) fail('not_found', 'department_id');
+    // 비관리자가 타 부서에 비밀 프로젝트를 만들면 본인이 못 보는 상태가 되므로 금지
+    if (isSecret === 1 && Number(ctx.userRow.is_admin) !== 1 && departmentId !== Number(ctx.userRow.department_id)) {
+      fail('forbidden');
+    }
+    if (get('SELECT id FROM projects WHERE department_id = ? AND name = ?', departmentId, name)) {
+      fail('duplicate_name', 'name');
+    }
+    const next = Number(
+      get('SELECT COALESCE(MAX(sort_order), 0) + 1 AS n FROM projects WHERE department_id = ?', departmentId).n,
+    );
+    const now = nowIso();
+    return Number(
+      run(
+        'INSERT INTO projects (department_id, name, description, is_secret, sort_order, created_by, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
+        departmentId,
+        name,
+        description,
+        isSecret,
+        next,
+        ctx.userId,
+        now,
+        now,
+      ).lastInsertRowid,
+    );
+  });
+  return { project: toProject(loadProjectRow(projectId)) };
+}
+
+function actionProjectUpdate(body, ctx) {
+  const projectId = requireId(body, 'project_id');
+  const hasName = has(body, 'name');
+  const name = hasName ? requireName(body) : null;
+  const hasDescription = has(body, 'description');
+  const description = hasDescription ? requireDescription(body) : null;
+  const hasSecret = has(body, 'is_secret');
+  const isSecret = hasSecret ? requireFlag(body, 'is_secret') : null;
+  tx(() => {
+    const project = loadVisibleProject(ctx, projectId);
+    if (!hasName && !hasDescription && !hasSecret) return;
+    const departmentId = Number(project.department_id);
+    if (
+      hasSecret &&
+      isSecret === 1 &&
+      Number(ctx.userRow.is_admin) !== 1 &&
+      departmentId !== Number(ctx.userRow.department_id)
+    ) {
+      fail('forbidden');
+    }
+    if (hasName && get('SELECT id FROM projects WHERE department_id = ? AND name = ? AND id <> ?', departmentId, name, projectId)) {
+      fail('duplicate_name', 'name');
+    }
+    run(
+      'UPDATE projects SET name = ?, description = ?, is_secret = ?, updated_at = ? WHERE id = ?',
+      hasName ? name : project.name,
+      hasDescription ? description : project.description,
+      hasSecret ? isSecret : Number(project.is_secret),
+      nowIso(),
+      projectId,
+    );
+  });
+  return { project: toProject(loadProjectRow(projectId)) };
+}
+
+function actionProjectDelete(body, ctx) {
+  const projectId = requireId(body, 'project_id');
+  tx(() => {
+    loadVisibleProject(ctx, projectId);
+    run('DELETE FROM part_teams WHERE part_id IN (SELECT id FROM parts WHERE project_id = ?)', projectId);
+    run('DELETE FROM part_edges WHERE project_id = ?', projectId);
+    run('DELETE FROM parts WHERE project_id = ?', projectId);
+    run('DELETE FROM projects WHERE id = ?', projectId);
+  });
+  return {};
+}
+
+function actionPartCreate(body, ctx) {
+  const projectId = requireId(body, 'project_id');
+  const name = requireName(body);
+  const description = has(body, 'description') ? requireDescription(body) : '';
+  const posX = has(body, 'pos_x') ? requirePos(body, 'pos_x') : 0;
+  const posY = has(body, 'pos_y') ? requirePos(body, 'pos_y') : 0;
+  const partId = tx(() => {
+    loadVisibleProject(ctx, projectId);
+    const next = Number(
+      get('SELECT COALESCE(MAX(sort_order), 0) + 1 AS n FROM parts WHERE project_id = ?', projectId).n,
+    );
+    const now = nowIso();
+    const id = Number(
+      run(
+        'INSERT INTO parts (project_id, name, description, pos_x, pos_y, sort_order, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
+        projectId,
+        name,
+        description,
+        posX,
+        posY,
+        next,
+        now,
+        now,
+      ).lastInsertRowid,
+    );
+    touchProject(projectId, now);
+    return id;
+  });
+  return { part: toPart(requirePartInProject(projectId, partId, 'part_id')) };
+}
+
+function actionPartUpdate(body, ctx) {
+  const projectId = requireId(body, 'project_id');
+  const partId = requireId(body, 'part_id');
+  const hasName = has(body, 'name');
+  const name = hasName ? requireName(body) : null;
+  const hasDescription = has(body, 'description');
+  const description = hasDescription ? requireDescription(body) : null;
+  const hasPosX = has(body, 'pos_x');
+  const posX = hasPosX ? requirePos(body, 'pos_x') : null;
+  const hasPosY = has(body, 'pos_y');
+  const posY = hasPosY ? requirePos(body, 'pos_y') : null;
+  tx(() => {
+    loadVisibleProject(ctx, projectId);
+    const part = requirePartInProject(projectId, partId, 'part_id');
+    const newName = hasName ? name : part.name;
+    const newDescription = hasDescription ? description : part.description;
+    const newPosX = hasPosX ? posX : Number(part.pos_x);
+    const newPosY = hasPosY ? posY : Number(part.pos_y);
+    // 실제로 바뀐 값이 없으면 쓰지 않는다(프로젝트 updated_at 도 그대로)
+    if (
+      newName === part.name &&
+      newDescription === part.description &&
+      newPosX === Number(part.pos_x) &&
+      newPosY === Number(part.pos_y)
+    ) {
+      return;
+    }
+    const now = nowIso();
+    run(
+      'UPDATE parts SET name = ?, description = ?, pos_x = ?, pos_y = ?, updated_at = ? WHERE id = ?',
+      newName,
+      newDescription,
+      newPosX,
+      newPosY,
+      now,
+      partId,
+    );
+    touchProject(projectId, now);
+  });
+  return { part: toPart(requirePartInProject(projectId, partId, 'part_id')) };
+}
+
+function actionPartDelete(body, ctx) {
+  const projectId = requireId(body, 'project_id');
+  const partId = requireId(body, 'part_id');
+  tx(() => {
+    loadVisibleProject(ctx, projectId);
+    requirePartInProject(projectId, partId, 'part_id');
+    run('DELETE FROM part_teams WHERE part_id = ?', partId);
+    run('DELETE FROM part_edges WHERE from_part_id = ? OR to_part_id = ?', partId, partId);
+    run('DELETE FROM parts WHERE id = ?', partId);
+    touchProject(projectId, nowIso());
+  });
+  return {};
+}
+
+function actionEdgeCreate(body, ctx) {
+  const projectId = requireId(body, 'project_id');
+  const fromPartId = requireId(body, 'from_part_id');
+  const toPartId = requireId(body, 'to_part_id');
+  const result = tx(() => {
+    loadVisibleProject(ctx, projectId);
+    requirePartInProject(projectId, fromPartId, 'from_part_id');
+    requirePartInProject(projectId, toPartId, 'to_part_id');
+    if (fromPartId === toPartId) fail('edge_cycle', 'to_part_id');
+    const existing = get(`${EDGE_SELECT} WHERE from_part_id = ? AND to_part_id = ?`, fromPartId, toPartId);
+    if (existing) return { edge: toEdge(existing), created: false };
+    if (edgeWouldCreateCycle(projectId, fromPartId, toPartId)) fail('edge_cycle', 'to_part_id');
+    const now = nowIso();
+    const edgeId = Number(
+      run(
+        'INSERT INTO part_edges (project_id, from_part_id, to_part_id, created_at) VALUES (?, ?, ?, ?)',
+        projectId,
+        fromPartId,
+        toPartId,
+        now,
+      ).lastInsertRowid,
+    );
+    touchProject(projectId, now);
+    return { edge: toEdge(get(`${EDGE_SELECT} WHERE id = ?`, edgeId)), created: true };
+  });
+  return result;
+}
+
+function actionEdgeDelete(body, ctx) {
+  const projectId = requireId(body, 'project_id');
+  const edgeId = requireId(body, 'edge_id');
+  tx(() => {
+    loadVisibleProject(ctx, projectId);
+    if (!get('SELECT id FROM part_edges WHERE id = ? AND project_id = ?', edgeId, projectId)) fail('not_found', 'edge_id');
+    run('DELETE FROM part_edges WHERE id = ?', edgeId);
+    touchProject(projectId, nowIso());
+  });
+  return {};
+}
+
+function actionPartTeamAdd(body, ctx) {
+  const projectId = requireId(body, 'project_id');
+  const partId = requireId(body, 'part_id');
+  const teamId = requireId(body, 'team_id');
+  const added = tx(() => {
+    loadVisibleProject(ctx, projectId);
+    requirePartInProject(projectId, partId, 'part_id');
+    requireTeamExists(teamId);
+    const now = nowIso();
+    const changes = Number(
+      run(
+        "INSERT OR IGNORE INTO part_teams (part_id, team_id, status, updated_by, updated_at, created_at) VALUES (?, ?, 'not_started', ?, ?, ?)",
+        partId,
+        teamId,
+        ctx.userId,
+        now,
+        now,
+      ).changes,
+    );
+    if (changes > 0) touchProject(projectId, now);
+    return changes > 0;
+  });
+  return { part_team: toPartTeam(loadPartTeamRow(partId, teamId)), added };
+}
+
+function actionPartTeamRemove(body, ctx) {
+  const projectId = requireId(body, 'project_id');
+  const partId = requireId(body, 'part_id');
+  const teamId = requireId(body, 'team_id');
+  const removed = tx(() => {
+    loadVisibleProject(ctx, projectId);
+    requirePartInProject(projectId, partId, 'part_id');
+    requireTeamExists(teamId);
+    const changes = Number(run('DELETE FROM part_teams WHERE part_id = ? AND team_id = ?', partId, teamId).changes);
+    if (changes > 0) touchProject(projectId, nowIso());
+    return changes > 0;
+  });
+  return { removed };
+}
+
+function actionPartTeamMove(body, ctx) {
+  const projectId = requireId(body, 'project_id');
+  const fromPartId = requireId(body, 'from_part_id');
+  const toPartId = requireId(body, 'to_part_id');
+  const teamId = requireId(body, 'team_id');
+  if (fromPartId === toPartId) fail('validation_error', 'to_part_id');
+  const merged = tx(() => {
+    loadVisibleProject(ctx, projectId);
+    requirePartInProject(projectId, fromPartId, 'from_part_id');
+    requirePartInProject(projectId, toPartId, 'to_part_id');
+    requireTeamExists(teamId);
+    if (!loadPartTeamRow(fromPartId, teamId)) fail('not_found', 'team_id');
+    let isMerged;
+    if (loadPartTeamRow(toPartId, teamId)) {
+      // 대상 파트에 이미 같은 팀이 있으면 원본만 정리하고 대상 행(상태 포함)은 유지
+      run('DELETE FROM part_teams WHERE part_id = ? AND team_id = ?', fromPartId, teamId);
+      isMerged = true;
+    } else {
+      // 원본 행의 status·updated_by·updated_at·created_at 을 그대로 보존하고 파트만 옮긴다
+      run('UPDATE part_teams SET part_id = ? WHERE part_id = ? AND team_id = ?', toPartId, fromPartId, teamId);
+      isMerged = false;
+    }
+    touchProject(projectId, nowIso());
+    return isMerged;
+  });
+  return { part_team: toPartTeam(loadPartTeamRow(toPartId, teamId)), merged };
+}
+
+function actionPartTeamStatus(body, ctx) {
+  const projectId = requireId(body, 'project_id');
+  const partId = requireId(body, 'part_id');
+  const teamId = requireId(body, 'team_id');
+  const status = requireStatus(body);
+  tx(() => {
+    // 비밀모드 판정이 팀장 판정보다 먼저
+    loadVisibleProject(ctx, projectId);
+    requirePartInProject(projectId, partId, 'part_id');
+    if (!loadPartTeamRow(partId, teamId)) fail('not_found', 'team_id');
+    // 팀장 또는 관리자만 상태 변경 가능 (can_project_edit 보유 여부와 무관)
+    const team = get('SELECT leader_user_id FROM teams WHERE id = ?', teamId);
+    const isLeader = team && team.leader_user_id !== null && Number(team.leader_user_id) === ctx.userId;
+    if (Number(ctx.userRow.is_admin) !== 1 && !isLeader) fail('forbidden');
+    const now = nowIso();
+    run(
+      'UPDATE part_teams SET status = ?, updated_by = ?, updated_at = ? WHERE part_id = ? AND team_id = ?',
+      status,
+      ctx.userId,
+      now,
+      partId,
+      teamId,
+    );
+    touchProject(projectId, now);
+  });
+  return { part_team: toPartTeam(loadPartTeamRow(partId, teamId)) };
+}
+
+// action 정의: 32개 (index.php와 동일 이름·메서드·권한)
 // auth: 'public' | 'login', perm: 판정할 사용자 플래그(없으면 로그인만)
 const ACTIONS = {
   'login_users': { method: 'GET', auth: 'public', handler: actionLoginUsers },
@@ -827,6 +1403,20 @@ const ACTIONS = {
   'user_create': { method: 'POST', auth: 'login', perm: 'is_admin', handler: actionUserCreate },
   'user_update': { method: 'POST', auth: 'login', perm: 'is_admin', handler: actionUserUpdate },
   'user_delete': { method: 'POST', auth: 'login', perm: 'is_admin', handler: actionUserDelete },
+  'projects': { method: 'GET', auth: 'login', handler: actionProjects },
+  'project_detail': { method: 'GET', auth: 'login', handler: actionProjectDetail },
+  'project_create': { method: 'POST', auth: 'login', perm: 'can_project_create', handler: actionProjectCreate },
+  'project_update': { method: 'POST', auth: 'login', perm: 'can_project_edit', handler: actionProjectUpdate },
+  'project_delete': { method: 'POST', auth: 'login', perm: 'can_project_delete', handler: actionProjectDelete },
+  'part_create': { method: 'POST', auth: 'login', perm: 'can_project_edit', handler: actionPartCreate },
+  'part_update': { method: 'POST', auth: 'login', perm: 'can_project_edit', handler: actionPartUpdate },
+  'part_delete': { method: 'POST', auth: 'login', perm: 'can_project_edit', handler: actionPartDelete },
+  'edge_create': { method: 'POST', auth: 'login', perm: 'can_project_edit', handler: actionEdgeCreate },
+  'edge_delete': { method: 'POST', auth: 'login', perm: 'can_project_edit', handler: actionEdgeDelete },
+  'part_team_add': { method: 'POST', auth: 'login', perm: 'can_project_edit', handler: actionPartTeamAdd },
+  'part_team_remove': { method: 'POST', auth: 'login', perm: 'can_project_edit', handler: actionPartTeamRemove },
+  'part_team_move': { method: 'POST', auth: 'login', perm: 'can_project_edit', handler: actionPartTeamMove },
+  'part_team_status': { method: 'POST', auth: 'login', handler: actionPartTeamStatus },
 };
 
 // ---------------------------------------------------------------------------
@@ -908,6 +1498,7 @@ async function handleRequest(req, res) {
     ctx = loadSession(req);
     if (!ctx) fail('unauthorized');
     if (def.perm && Number(ctx.userRow[def.perm]) !== 1) fail('forbidden');
+    ctx.query = url.searchParams; // GET 쿼리 파라미터 (requireQueryId)
   }
   // ⑥~⑧ 필드 검증·참조·충돌은 핸들러 내부
   const result = def.handler(body, ctx, res, req);
