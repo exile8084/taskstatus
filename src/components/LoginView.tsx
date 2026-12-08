@@ -3,7 +3,6 @@ import { api, errorMessage } from '../api';
 import { PHRASES } from '../phrases';
 import type { DepartmentBrief, UserDetail, UserSummary } from '../types';
 import { digitsOnly, ui } from '../ui';
-import { HammerButton } from './HammerButton';
 import { LoadState } from './LoadState';
 
 export function LoginView({ onLogin }: { onLogin: (user: UserDetail) => void }) {
@@ -50,10 +49,7 @@ export function LoginView({ onLogin }: { onLogin: (user: UserDetail) => void }) 
 
   return (
     <main className="mx-auto w-full max-w-md px-3 py-8">
-      <div className="mb-4 flex items-center justify-center gap-1">
-        <h1 className="text-2xl font-bold">{PHRASES.appName}</h1>
-        <HammerButton slot="header" />
-      </div>
+      <h1 className="mb-4 text-center text-2xl font-bold">{PHRASES.appName}</h1>
       <section className={ui.card}>
         <h2 className="mb-3 text-base font-semibold">{PHRASES.login.title}</h2>
         {!data ? (

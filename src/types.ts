@@ -94,4 +94,30 @@ export type ProjectDetail = {
   departments: DepartmentBrief[];
 };
 
+export type FeedbackStatus = 'open' | 'reviewing' | 'in_progress' | 'done' | 'needs_review' | 'rejected';
+
+export const FEEDBACK_STATUSES: readonly FeedbackStatus[] = [
+  'open',
+  'reviewing',
+  'in_progress',
+  'done',
+  'needs_review',
+  'rejected',
+];
+
+export type Feedback = {
+  id: number;
+  title: string;
+  content: string;
+  status: FeedbackStatus;
+  ai_note: string;
+  commit_sha: string;
+  /** 작성자가 삭제되면 null */
+  created_by: number | null;
+  /** 등록 시점 작성자 이름(사용자 삭제 후에도 유지) */
+  created_by_name: string;
+  created_at: string;
+  updated_at: string;
+};
+
 export type ApiError ={ code: string; message: string; field?: string; details?: Record<string, number> };

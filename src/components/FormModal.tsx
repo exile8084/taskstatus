@@ -16,9 +16,13 @@ type Props = {
   /** 성공하면 호출한 쪽에서 모달을 닫는다. 실패(throw)하면 모달 안에 오류를 표시한다. */
   onSubmit: () => Promise<void>;
   children: ReactNode;
+  /** 헤더 망치 버튼 숨김(피드백 관련 모달) */
+  hideFeedback?: boolean;
+  /** 제출 중 버튼 문구(없으면 submitLabel 유지) */
+  busyLabel?: string;
 };
 
-export function FormModal({ title, submitLabel, danger, disabled, onClose, onSubmit, children }: Props) {
+export function FormModal({ title, submitLabel, danger, disabled, onClose, onSubmit, children, hideFeedback, busyLabel }: Props) {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
 
@@ -37,7 +41,7 @@ export function FormModal({ title, submitLabel, danger, disabled, onClose, onSub
   };
 
   return (
-    <Modal title={title} onClose={onClose}>
+    <Modal title={title} onClose={onClose} hideFeedback={hideFeedback}>
       <form className="flex flex-col gap-3" onSubmit={submit} noValidate>
         {children}
         {error && (
@@ -50,7 +54,7 @@ export function FormModal({ title, submitLabel, danger, disabled, onClose, onSub
             {PHRASES.common.cancel}
           </button>
           <button type="submit" className={danger ? ui.danger : ui.primary} disabled={busy || disabled}>
-            {submitLabel}
+            {busy && busyLabel ? busyLabel : submitLabel}
           </button>
         </div>
       </form>

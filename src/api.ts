@@ -3,6 +3,8 @@ import type {
   ApiError,
   Department,
   DepartmentBrief,
+  Feedback,
+  FeedbackStatus,
   Part,
   PartEdge,
   PartTeam,
@@ -99,7 +101,7 @@ export const api = {
   loginUsers: () => request<{ departments: DepartmentBrief[]; users: UserSummary[] }>('login_users'),
   login: (user_id: number, pin: string) => request<{ user: UserDetail }>('login', { user_id, pin }),
   logout: () => request<object>('logout', {}),
-  me: () => request<{ user: UserDetail }>('me'),
+  me: () => request<{ user: UserDetail; needsReviewCount: number }>('me'),
   changePin: (current_pin: string, new_pin: string) => request<object>('change_pin', { current_pin, new_pin }),
 
   board: () => request<{ departments: Department[]; users: UserSummary[]; teams: Team[] }>('board'),
@@ -147,6 +149,21 @@ export const api = {
     request<{ part_team: PartTeam; merged: boolean }>('part_team_move', { project_id, from_part_id, to_part_id, team_id }),
   partTeamStatus: (project_id: number, part_id: number, team_id: number, status: PartTeamStatus) =>
     request<{ part_team: PartTeam }>('part_team_status', { project_id, part_id, team_id, status }),
+
+  feedbacks: () => request<{ feedbacks: Feedback[] }>('feedbacks'),
+  feedbackCreate: (title: string, content: string) =>
+    request<{ feedback: Feedback }>('feedback_create', { title, content }),
+  feedbackDelete: (feedback_id: number) => request<object>('feedback_delete', { feedback_id }),
+  feedbackUpdateStatus: (input: FeedbackStatusInput) =>
+    request<{ feedback: Feedback }>('feedback_update_status', input),
+};
+
+export type FeedbackStatusInput = {
+  feedback_id: number;
+  status: FeedbackStatus;
+  ai_note?: string;
+  commit_sha?: string;
+  title?: string;
 };
 
 export type ProjectCreateInput = { department_id: number; name: string; description?: string; is_secret?: boolean };

@@ -73,6 +73,14 @@ export const BackIcon = () => (
   </Icon>
 );
 
+/** 진행 중 표시용 회전 화살표. 회전은 사용하는 쪽에서 animate-spin 으로 준다. */
+export const SpinIcon = ({ className }: { className?: string }) => (
+  <Icon className={className}>
+    <path d="M21 12a9 9 0 1 1-2.64-6.36" />
+    <path d="M21 3v6h-6" />
+  </Icon>
+);
+
 export const TrashIcon = () => (
   <Icon>
     <path d="M3 6h18M8 6V4h8v2M19 6l-1 14H6L5 6M10 11v6M14 11v6" />
