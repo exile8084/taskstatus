@@ -13,10 +13,13 @@ export const COOKIE_NAME = 'taskstatus_session';
 const START_TIMEOUT_MS = 10000;
 const LISTEN_RE = /listening on http:\/\/127\.0\.0\.1:(\d+)/;
 
-function spawnServer(dbPath) {
+// 개발자 PC 의 환경 변수로 실제 Gemini·웹훅이 호출되지 않게 비운다. 필요한 테스트만 options.env 로 주입한다.
+const ISOLATED_ENV = { GEMINI_API_KEY: '', AUTO_IMPROVE_WEBHOOK_URL: '', AUTO_IMPROVE_WEBHOOK_TOKEN: '' };
+
+function spawnServer(dbPath, env = {}) {
   const child = spawn(process.execPath, [path.join(ROOT, 'dev-server.mjs')], {
     cwd: ROOT,
-    env: { ...process.env, TASKSTATUS_DB: dbPath, PORT: '0' },
+    env: { ...process.env, ...ISOLATED_ENV, TASKSTATUS_DB: dbPath, PORT: '0', ...env },
     stdio: ['ignore', 'pipe', 'pipe'],
   });
   let stdout = '';
@@ -58,7 +61,10 @@ export function sessionSetCookie(headers) {
   return headers.getSetCookie().find((c) => c.startsWith(`${COOKIE_NAME}=`)) ?? null;
 }
 
-/** @param {{ prepareDb?: (dbPath: string) => void }} [options] prepareDb: 기동 전에 기존 DB 파일을 만들 때 사용 */
+/**
+ * @param {{ prepareDb?: (dbPath: string) => void, env?: Record<string, string> }} [options]
+ *   prepareDb: 기동 전에 기존 DB 파일을 만들 때 사용, env: 서버 프로세스에 추가할 환경 변수
+ */
 export async function startServer(options = {}) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'taskstatus-test-'));
   const dbPath = path.join(dir, 'nested', 'test.sqlite');
@@ -66,7 +72,7 @@ export async function startServer(options = {}) {
     fs.mkdirSync(path.dirname(dbPath), { recursive: true });
     options.prepareDb(dbPath);
   }
-  let proc = spawnServer(dbPath);
+  let proc = spawnServer(dbPath, options.env);
   let base;
   try {
     base = `http://127.0.0.1:${await proc.ready}`;
@@ -118,8 +124,8 @@ export async function startServer(options = {}) {
 
   async function restart() {
     await killAndWait(proc.child);
-    proc = spawnServer(dbPath);
-    base = `http://127.0.0.1:${await proc.ready}`;
+    proc = spawnServer(dbPath, options.env);
+    base =`http://127.0.0.1:${await proc.ready}`;
   }
 
   async function stop() {

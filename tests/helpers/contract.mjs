@@ -57,7 +57,15 @@ export const ACTIONS = {
   part_team_remove: ['POST', 'can_project_edit'],
   part_team_move: ['POST', 'can_project_edit'],
   part_team_status: ['POST', 'login'],
+  // 개선 요청·오류 신고 (02_TASKS 1.3)
+  feedbacks: ['GET', 'login'],
+  feedback_create: ['POST', 'login'],
+  feedback_delete: ['POST', 'login'],
+  feedback_update_status: ['POST', 'admin'],
 };
+
+/** 개선 요청 상태 6종 (02_TASKS 1.2) */
+export const FEEDBACK_STATUSES = ['open', 'reviewing', 'in_progress', 'done', 'needs_review', 'rejected'];
 
 /** 2차 3.2 상태 4종(범례 표시 순서) */
 export const PART_STATUSES = ['not_started', 'in_progress', 'paused', 'done'];
@@ -95,6 +103,11 @@ export const SHAPES = {
   PartEdge: ['id', 'project_id', 'from_part_id', 'to_part_id', 'created_at'],
   PartTeam: ['part_id', 'team_id', 'status', 'updated_by', 'updated_at', 'created_at'],
   TeamBrief: ['id', 'department_id', 'name', 'leader_user_id', 'leader_name', 'sort_order'],
+  // 02_TASKS 1.2 (키 순서 고정)
+  Feedback: [
+    'id', 'title', 'content', 'status', 'ai_note', 'commit_sha', 'created_by', 'created_by_name', 'created_at',
+    'updated_at',
+  ],
 };
 
 export const TIME_RE = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$/;

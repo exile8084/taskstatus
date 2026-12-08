@@ -107,6 +107,15 @@ describe('시드·로그인·세션', () => {
     }
   });
 
+  test('me: 최상위 needsReviewCount 정수, user 객체 형태는 그대로, login 응답 불변', async () => {
+    const body = expectOk(await c.get('me'));
+    assert.deepEqual(Object.keys(body).sort(), ['needsReviewCount', 'ok', 'user']);
+    assert.equal(body.needsReviewCount, 0);
+    expectShape(body.user, 'UserDetail');
+    const login = await c.s.request('login', { body: { user_id: body.user.id, pin: '0000' } });
+    assert.deepEqual(Object.keys(expectOk(login)).sort(), ['ok', 'user']);
+  });
+
   test('me 200 → logout → me 401, 쿠키 삭제', async () => {
     const session = await c.s.loginAdmin();
     expectOk(await c.get('me', session.cookie));
@@ -184,7 +193,7 @@ describe('공통 규칙: action·메서드·본문·검사 순서', () => {
     }
   });
 
-  test('32개 action: 반대 메서드는 405', async () => {
+  test('36개 action: 반대 메서드는 405', async () => {
     for (const [action, [method]] of Object.entries(ACTIONS)) {
       const other = method === 'GET' ? 'POST' : 'GET';
       const res = await c.s.request(action, { method: other, raw: other === 'POST' ? '{}' : undefined });
@@ -257,9 +266,9 @@ describe('관리자: 부서·사용자·권한', () => {
     await c?.s.stop();
   });
 
-  test('비관리자는 모든 can_* 를 가져도 관리자 action(12~18) 403', async () => {
+  test('비관리자는 모든 can_* 를 가져도 관리자 action(12~18, feedback_update_status) 403', async () => {
     const adminActions = Object.entries(ACTIONS).filter(([, [, perm]]) => perm === 'admin');
-    assert.equal(adminActions.length, 7);
+    assert.equal(adminActions.length, 8);
     const bodies = {
       department_create: { name: '침입' },
       department_update: { department_id: c.admin.user.department_id, name: '침입' },
@@ -267,6 +276,7 @@ describe('관리자: 부서·사용자·권한', () => {
       user_create: { name: '침입', department_id: c.admin.user.department_id, pin: '1234', is_admin: true },
       user_update: { user_id: plain.user.id, is_admin: true },
       user_delete: { user_id: c.admin.user.id },
+      feedback_update_status: { feedback_id: 1, status: 'done' },
     };
     for (const [action] of adminActions) {
       const res = action === 'admin_users' ? await c.get(action, plain.cookie) : await c.call(action, bodies[action], plain.cookie);

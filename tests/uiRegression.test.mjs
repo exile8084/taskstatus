@@ -637,6 +637,189 @@ describe('QA D-5: 같은 줄의 건너뛰기 연결 우회', () => {
   });
 });
 
+// ---------------------------------------------------------------------------
+// 개선 요청·오류 신고 UI (02_TASKS 5장 7)
+// ---------------------------------------------------------------------------
+describe('모달 스택: Escape 는 최상위 모달만', () => {
+  /** Modal 을 모의 훅으로 마운트한다. window 리스너·포커스는 기록용 모의값이다. */
+  function openStack() {
+    const listeners = new Set();
+    const window = {
+      addEventListener: (type, fn) => type === 'keydown' && listeners.add(fn),
+      removeEventListener: (type, fn) => type === 'keydown' && listeners.delete(fn),
+    };
+    let effects = [];
+    const react = {
+      useId: () => 'id',
+      useRef: (current) => ({ current }),
+      useState: (initial) => [typeof initial === 'function' ? initial() : initial, () => {}],
+      useEffect: (fn) => effects.push(fn),
+    };
+    const stubs = {
+      react,
+      'react/jsx-runtime': jsxRuntime,
+      'react-dom': { createPortal: (node) => node },
+      './ModalHeader': { ModalHeader: 'ModalHeader' },
+    };
+    const module = { exports: {} };
+    new Function('require', 'module', 'exports', 'window', 'document', 'HTMLElement', transpile(read('src/components/Modal.tsx')))(
+      (name) => {
+        assert.ok(name in stubs, `예상하지 못한 import: ${name}`);
+        return stubs[name];
+      },
+      module,
+      module.exports,
+      window,
+      { activeElement: null },
+      class {},
+    );
+    const mount = (onClose, props = {}) => {
+      effects = [];
+      const tree = module.exports.Modal({ title: '제목', onClose, children: null, ...props });
+      const cleanups = effects.map((fn) => fn());
+      return { tree, unmount: () => cleanups.forEach((fn) => fn?.()) };
+    };
+    const press = (key, extra = {}) => [...listeners].forEach((fn) => fn({ key, ...extra }));
+    return { mount, press, listeners };
+  }
+
+  test('겹친 모달에서 맨 위 1개만 닫고, 닫힌 뒤에는 다음 모달이 대상', () => {
+    const stack = openStack();
+    const closed = [];
+    const lower = stack.mount(() => closed.push('lower'));
+    const upper = stack.mount(() => closed.push('upper'));
+    assert.equal(stack.listeners.size, 1, '전역 리스너는 1개');
+    assert.deepEqual([lower.tree.props.style.zIndex, upper.tree.props.style.zIndex], [50, 51]);
+    stack.press('Enter');
+    stack.press('Escape', { isComposing: true });
+    stack.press('Escape');
+    assert.deepEqual(closed, ['upper']);
+    upper.unmount();
+    stack.press('Escape');
+    assert.deepEqual(closed, ['upper', 'lower']);
+    lower.unmount();
+    assert.equal(stack.listeners.size, 0);
+  });
+
+  test('hideFeedback 은 헤더로 전달(기본 false)', () => {
+    const stack = openStack();
+    const header = (tree) => findAll(tree, (n) => n.type === 'ModalHeader')[0].props;
+    assert.equal(header(stack.mount(() => {}).tree).hideFeedback, false);
+    assert.equal(header(stack.mount(() => {}, { hideFeedback: true }).tree).hideFeedback, true);
+  });
+});
+
+describe('망치 버튼·피드백 모달', () => {
+  const realPhrases = () => loadModule('src/phrases.ts', {});
+  const hammer = (context) => {
+    const { HammerButton } = loadModule('src/components/HammerButton.tsx', {
+      'react/jsx-runtime': jsxRuntime,
+      '../phrases': realPhrases(),
+      '../ui': { ui: {} },
+      './FeedbackContext': { useFeedback: () => context },
+      './icons': { HammerIcon: 'HammerIcon' },
+    });
+    return (props) => HammerButton(props);
+  };
+  const badge = (node) => findAll(node, (n) => n.type === 'span').map((n) => n.props.children);
+  const context = (is_admin, needsReviewCount, log = []) => ({
+    user: { is_admin },
+    needsReviewCount,
+    openFeedback: () => log.push(['list']),
+    openQuickReport: (name) => log.push(['quick', name]),
+  });
+
+  test('비로그인(컨텍스트 없음)은 렌더하지 않는다', () => {
+    assert.equal(hammer(null)({ slot: 'header' }), null);
+    assert.equal(hammer(null)({ slot: 'modal', modalName: 'a' }), null);
+  });
+
+  test('배지는 관리자 헤더에만, 10 이상은 9+', () => {
+    assert.deepEqual(badge(hammer(context(true, 9))({ slot: 'header' })), [9]);
+    assert.deepEqual(badge(hammer(context(true, 10))({ slot: 'header' })), ['9+']);
+    assert.deepEqual(badge(hammer(context(true, 0))({ slot: 'header' })), []);
+    assert.deepEqual(badge(hammer(context(false, 5))({ slot: 'header' })), []);
+    assert.deepEqual(badge(hammer(context(true, 5))({ slot: 'modal', modalName: 'a' })), []);
+  });
+
+  test('헤더는 목록 모달, 모달 헤더는 모달명과 함께 빠른 신고', () => {
+    const log = [];
+    const render = hammer(context(false, 0, log));
+    render({ slot: 'header' }).props.onClick();
+    const modal = render({ slot: 'modal', modalName: 'PIN 변경' });
+    assert.equal(modal.props['data-feedback-slot'], 'modal');
+    modal.props.onClick();
+    assert.deepEqual(log, [['list'], ['quick', 'PIN 변경']]);
+  });
+
+  test('빠른 신고: 제목은 비우고 [유형 - 모달명] 접두어로 등록', async () => {
+    for (const [pick, label] of [[null, '오류 신고'], ['improvement', '개선 요청']]) {
+      const slots = [];
+      let cursor = 0;
+      const sent = [];
+      let closed = 0;
+      class FormError extends Error {}
+      const { QuickReportModal } = loadModule('src/components/QuickReportModal.tsx', {
+        react: {
+          useState: (initial) => {
+            const index = cursor++;
+            if (!(index in slots)) slots[index] = initial;
+            return [slots[index], (value) => (slots[index] = value)];
+          },
+        },
+        'react/jsx-runtime': jsxRuntime,
+        '../api': { api: { feedbackCreate: async (...args) => sent.push(args) } },
+        '../phrases': realPhrases(),
+        '../ui': { ui: {} },
+        './FormModal': { FormModal: 'FormModal', FormError },
+        './Toast': { useToast: () => () => {} },
+      });
+      const render = () => {
+        cursor = 0;
+        return QuickReportModal({ modalName: '팀 수정', onClose: () => closed++ });
+      };
+      assert.equal(render().props.hideFeedback, true);
+      await assert.rejects(() => render().props.onSubmit(), FormError);
+      if (pick) findAll(render(), (n) => n.type === 'input' && n.props.value === pick)[0].props.onChange();
+      findAll(render(), (n) => n.type === 'textarea')[0].props.onChange({ target: { value: '  내용  ' } });
+      await render().props.onSubmit();
+      assert.deepEqual(sent, [['', `[${label} - 팀 수정]\n내용`]]);
+      assert.equal(closed, 1);
+    }
+  });
+
+  test('LoginView 에는 망치 버튼이 없고, 메인 헤더에는 있다', () => {
+    assert.doesNotMatch(read('src/components/LoginView.tsx'), /Hammer/);
+    assert.match(read('src/components/Header.tsx'), /<HammerButton slot="header" \/>/);
+    assert.match(read('src/components/ModalHeader.tsx'), /!hideFeedback && <HammerButton slot="modal" modalName=\{title\} \/>/);
+  });
+
+  test('피드백 관련 모달은 hideFeedback', () => {
+    const list = read('src/components/FeedbackModal.tsx');
+    assert.match(list, /<Modal title=\{PHRASES\.feedback\.modalTitle\}[^>]*\bhideFeedback\b/);
+    assert.match(list, /<ConfirmDeleteModal\b[\s\S]*?\bhideFeedback\b[\s\S]*?\/>/);
+    assert.match(read('src/components/QuickReportModal.tsx'), /<FormModal\b[\s\S]*?\bhideFeedback\b/);
+    for (const file of ['FormModal', 'ConfirmDeleteModal']) {
+      assert.match(read(`src/components/${file}.tsx`), /hideFeedback=\{hideFeedback\}/, file);
+    }
+  });
+
+  test('목록 폴링: 5000ms, 진행 중 항목이 없거나 변경 중이면 정지', () => {
+    const source = read('src/components/FeedbackModal.tsx');
+    assert.match(source, /const FEEDBACK_POLL_MS = 5000;/);
+    assert.match(source, /intervalMs: FEEDBACK_POLL_MS, paused: !hasActive \|\| busy \|\| deleting !== null/);
+    assert.match(source, /ACTIVE_STATUSES: FeedbackStatus\[\] = \['open', 'reviewing', 'in_progress'\];/);
+    assert.match(read('src/usePolling.ts'), /document\.hidden/);
+  });
+
+  test('로그아웃 시 피드백 모달을 모두 닫고 배지를 초기화', () => {
+    const body = read('src/App.tsx').match(/const signOutLocally = useCallback\(\(\) => \{([\s\S]*?)\n {2}\}, \[\]\);/)[1];
+    for (const call of ['setFeedbackOpen(false)', 'setQuickReport(null)', 'setNeedsReviewCount(0)']) {
+      assert.ok(body.includes(call), call);
+    }
+  });
+});
+
 describe('PartCard 배율: 폭만 줄고 글자 크기·기능 유지', () => {
   const { PartCard } = loadModule('src/components/PartCard.tsx', {
     react: { useRef: (current) => ({ current }), useLayoutEffect: () => {} },

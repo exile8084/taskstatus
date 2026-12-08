@@ -6,7 +6,7 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { describe, test } from 'node:test';
-import { ACTIONS, ERRORS, VECTOR } from './helpers/contract.mjs';
+import { ACTIONS, ERRORS, FEEDBACK_STATUSES, VECTOR } from './helpers/contract.mjs';
 import { SCHEMA_V1_SQL } from './helpers/schema-v1.mjs';
 import { ROOT } from './helpers/server.mjs';
 
@@ -106,6 +106,16 @@ describe('PHP 7.4 문법', () => {
     });
   }
 
+  test('금지 문법 검사 대상에 개선 요청 코드가 남아 있다(주석·문자열 제거 후)', () => {
+    for (const name of [
+      'ts_load_config_file', 'ts_config_value', 'ts_http_post_json', 'ts_normalize_generated_title',
+      'ts_generate_feedback_title', 'ts_send_feedback_webhook', 'ts_to_feedback', 'ts_action_feedbacks',
+      'ts_action_feedback_create', 'ts_action_feedback_delete', 'ts_action_feedback_update_status',
+    ]) {
+      assert.ok(code.includes(`function ${name}(`), name);
+    }
+  });
+
   test('파일 시작은 <?php (BOM·선행 출력 없음)', () => {
     assert.ok(fs.readFileSync(path.join(ROOT, PHP_FILE)).subarray(0, 5).equals(Buffer.from('<?php')));
   });
@@ -124,8 +134,8 @@ function normalizeAction(method, auth, perm) {
 }
 
 describe('dev-server.mjs ↔ index.php ↔ 계약 동기화', () => {
-  test('action 32개의 이름·메서드·권한', () => {
-    assert.equal(Object.keys(ACTIONS).length, 32);
+  test('action 36개의 이름·메서드·권한', () => {
+    assert.equal(Object.keys(ACTIONS).length, 36);
     const nodeActions = Object.fromEntries(
       [...node.matchAll(/'(\w+)': \{ method: '(\w+)', auth: '(\w+)'(?:, perm: '(\w+)')?, handler:/g)].map((m) => [
         m[1],
@@ -162,21 +172,21 @@ describe('dev-server.mjs ↔ index.php ↔ 계약 동기화', () => {
     const nodeSql = node.match(/const SCHEMA_SQL = `\n([\s\S]*?)`;/)[1].trim();
     const phpSql = php.match(/<<<'SQL'\n([\s\S]*?)\nSQL\n/)[1].trim();
     assert.equal(phpSql, nodeSql);
-    assert.equal((nodeSql.match(/CREATE TABLE IF NOT EXISTS/g) ?? []).length, 9);
-    assert.ok(nodeSql.endsWith('CREATE INDEX IF NOT EXISTS idx_part_teams_team ON part_teams(team_id);'), '마지막 문장');
+    assert.equal((nodeSql.match(/CREATE TABLE IF NOT EXISTS/g) ?? []).length, 10);
+    assert.ok(nodeSql.endsWith('CREATE INDEX IF NOT EXISTS idx_feedbacks_status ON feedbacks(status);'), '마지막 문장');
     assert.ok(nodeSql.startsWith(SCHEMA_V1_SQL.trim()), '1차 5개 테이블 DDL 은 그대로');
     assert.doesNotMatch(node + php, /ALTER TABLE/);
   });
 
   test('SQL 쿼리 문자열 집합 동일(트랜잭션·정리 구문 누락 점검)', () => {
     const queries = (source) => {
-      const body = source.replace(/CREATE TABLE[\s\S]*?idx_part_teams_team ON part_teams\(team_id\);/, '');
+      const body = source.replace(/CREATE TABLE[\s\S]*?idx_feedbacks_status ON feedbacks\(status\);/, '');
       const found = [...body.matchAll(/(['"`])((?:SELECT|INSERT|UPDATE|DELETE|BEGIN|COMMIT|ROLLBACK|PRAGMA)\b(?:(?!\1)[\s\S])*)\1/g)];
       return [...new Set(found.map((m) => m[2].replace(/\s+/g, ' ').replace(/;$/, '').trim()))].sort();
     };
     assert.deepEqual(queries(php), queries(node));
     // 대조 대상이 2차 SQL 을 실제로 포함하는지 확인
-    for (const table of ['projects', 'parts', 'part_edges', 'part_teams']) {
+    for (const table of ['projects', 'parts', 'part_edges', 'part_teams', 'feedbacks']) {
       assert.ok(queries(node).some((q) => q.includes(` ${table}`)), table);
     }
   });
@@ -244,6 +254,44 @@ describe('dev-server.mjs ↔ index.php ↔ 계약 동기화', () => {
     }
     assert.match(php, /\$pdo->exec\('BEGIN IMMEDIATE'\)/);
     assert.doesNotMatch(stripPhp(php), /->beginTransaction\(/);
+  });
+
+  test('개선 요청 상수·조회문·웹훅 이벤트 동일 (02_TASKS 1.3·1.5)', () => {
+    const nodeConst = (name) => node.match(new RegExp(`const ${name} = ([^\\n]+);`))?.[1];
+    const phpConst = (name) => php.match(new RegExp(`define\\('TS_${name}', ([^\\n]+)\\);`))?.[1];
+    for (const name of [
+      'MAX_FEEDBACK_TITLE_LENGTH', 'MAX_FEEDBACK_CONTENT_LENGTH', 'MAX_FEEDBACK_NOTE_LENGTH', 'FEEDBACK_SELECT',
+      'GEMINI_TITLE_URL', 'GEMINI_TITLE_TIMEOUT_MS', 'GEMINI_TITLE_PROMPT', 'WEBHOOK_TIMEOUT_MS',
+    ]) {
+      assert.ok(nodeConst(name), name);
+      assert.equal(phpConst(name), nodeConst(name), name);
+    }
+    assert.equal(nodeConst('WEBHOOK_TIMEOUT_MS'), '1500');
+    assert.equal(nodeConst('GEMINI_TITLE_TIMEOUT_MS'), '10000');
+    assert.match(nodeConst('GEMINI_TITLE_URL'), /gemini-3\.5-flash:generateContent/);
+    const list = (text) => [...text.matchAll(/'(\w+)'/g)].map((m) => m[1]);
+    assert.deepEqual(list(nodeConst('FEEDBACK_STATUSES')), FEEDBACK_STATUSES);
+    assert.deepEqual(list(php.match(/\$GLOBALS\['TS_FEEDBACK_STATUSES'\] = array\(([^)]*)\)/)[1]), FEEDBACK_STATUSES);
+    for (const fragment of [' ORDER BY id DESC', "'feedback_created'", "'feedback_reopened'", 'X-Webhook-Token', 'x-goog-api-key']) {
+      assert.ok(node.includes(fragment), `dev-server: ${fragment}`);
+      assert.ok(php.includes(fragment), `index.php: ${fragment}`);
+    }
+  });
+
+  test('개선 요청 외부 호출은 트랜잭션 밖: 제목 생성 → tx → 웹훅', () => {
+    for (const [body, generate, tx, send] of [
+      [phpFunction('feedback_create'), 'ts_generate_feedback_title(', 'ts_tx(', 'ts_send_feedback_webhook('],
+      [nodeFunction('feedback_create'), 'generateFeedbackTitle(', 'tx(() =>', 'sendFeedbackWebhook('],
+    ]) {
+      const order = [generate, tx, send].map((s) => body.indexOf(s));
+      assert.ok(order.every((i) => i >= 0), String(order));
+      assert.deepEqual(order, [...order].sort((a, b) => a - b));
+    }
+  });
+
+  test('설정 샘플 파일은 빈 값', () => {
+    assert.match(read('public/api/secret.example.php'), /return array\('gemini_api_key' => ''\);/);
+    assert.match(read('public/api/webhook.example.php'), /return array\('url' => '', 'token' => ''\);/);
   });
 
   test('data/.htaccess 가 DB 웹 접근을 차단', () => {
