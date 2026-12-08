@@ -19,9 +19,9 @@ const GIT_TIMEOUT_MS = 5 * MINUTE;
 const DEPLOY_POLL_MS = 15 * 1000;
 const OUTPUT_LIMIT = 2 * 1024 * 1024;
 const LOG_TAIL_CHARS = 6000;
-const SESSION_COOKIE = 'taskstatus_session';
-const REQUIRED_ENV = ['NAS_API_URL', 'NAS_ADMIN_NAME', 'NAS_ADMIN_PIN', 'NAS_SSH_HOST'];
+const REQUIRED_ENV = ['NAS_API_URL', 'NAS_SSH_HOST', 'AUTO_IMPROVE_WEBHOOK_TOKEN'];
 // 자식 프로세스(agy·claude·빌드·테스트)에 넘기지 않는 환경 변수
+// NAS_ADMIN_PIN 은 더 이상 쓰지 않지만 이전 설정에 남은 값이 넘어가지 않게 유지한다.
 const SECRET_ENV = ['NAS_ADMIN_PIN', 'SMTP_PASS', 'AUTO_IMPROVE_WEBHOOK_TOKEN', 'GEMINI_API_KEY', 'AUTO_IMPROVE_WEBHOOK_URL'];
 
 // .gitignore 내용과 무관하게 stage·삭제하지 않는 경로
@@ -265,59 +265,46 @@ function childEnv(env) {
   return result;
 }
 
-// ---------- NAS API (02_TASKS 1.7) ----------
+// ---------- NAS API (X-Webhook-Token 인증) ----------
 
-async function createNasClient(env) {
-  let cookie = '';
+// 토큰으로 인증되는 action 은 feedbacks, feedback_update_status 뿐이다.
+function createNasClient(env) {
+  const token = String(env.AUTO_IMPROVE_WEBHOOK_TOKEN);
+  // 헤더에 넣을 수 없는 값이면 fetch 오류 메시지에 토큰이 실릴 수 있으므로 먼저 거른다.
+  if (!/^[\x20-\x7e]+$/.test(token)) {
+    throw new Error('AUTO_IMPROVE_WEBHOOK_TOKEN 에 사용할 수 없는 문자가 있습니다(영문·숫자·기호만 가능).');
+  }
 
   async function call(action, body) {
     const url = new URL(env.NAS_API_URL);
     url.searchParams.set('action', action);
-    const headers = { Accept: 'application/json' };
-    if (cookie) headers.Cookie = cookie;
+    const headers = { Accept: 'application/json', 'X-Webhook-Token': token };
     if (body) headers['Content-Type'] = 'application/json';
     const response = await fetch(url, {
       method: body ? 'POST' : 'GET',
       headers,
       body: body ? JSON.stringify(body) : undefined,
+      redirect: 'error', // 리다이렉트 대상에 토큰이 전달되지 않게 한다.
       signal: AbortSignal.timeout(30000),
     });
     const data = await response.json().catch(() => null);
     if (!response.ok || !data?.ok) {
-      const error = new Error(`NAS API ${action} 실패 (HTTP ${response.status}${data?.error?.code ? `, ${data.error.code}` : ''})`);
+      const code = data?.error?.code ? `, ${data.error.code}` : '';
+      const hint =
+        response.status === 401
+          ? ': 토큰 인증 실패. Mac .env 의 AUTO_IMPROVE_WEBHOOK_TOKEN 과 NAS api/webhook.php 의 token 이 같은지, ' +
+            'NAS 토큰이 비어 있지 않은지, NAS 에 최신 배포가 반영되었는지 확인해 주세요.'
+          : '';
+      const error = new Error(`NAS API ${action} 실패 (HTTP ${response.status}${code})${hint}`);
       error.status = response.status;
       throw error;
     }
-    return { data, response };
+    return data;
   }
 
-  async function login() {
-    cookie = '';
-    const { data } = await call('login_users');
-    const user = data.users.find((item) => item.name === env.NAS_ADMIN_NAME);
-    if (!user) throw new Error('NAS_ADMIN_NAME 과 일치하는 사용자가 없습니다.');
-    const { response } = await call('login', { user_id: Number(user.id), pin: String(env.NAS_ADMIN_PIN) });
-    cookie = response.headers
-      .getSetCookie()
-      .map((line) => line.split(';')[0])
-      .find((pair) => pair.startsWith(`${SESSION_COOKIE}=`));
-    if (!cookie) throw new Error('로그인 응답에 세션 쿠키가 없습니다.');
-  }
-
-  async function authed(action, body) {
-    try {
-      return (await call(action, body)).data;
-    } catch (error) {
-      if (error.status !== 401) throw error;
-      await login();
-      return (await call(action, body)).data;
-    }
-  }
-
-  await login();
   return {
-    feedbacks: async () => (await authed('feedbacks')).feedbacks,
-    update: (feedback_id, status, extra = {}) => authed('feedback_update_status', { feedback_id, status, ...extra }),
+    feedbacks: async () => (await call('feedbacks')).feedbacks,
+    update: (feedback_id, status, extra = {}) => call('feedback_update_status', { feedback_id, status, ...extra }),
   };
 }
 
@@ -660,7 +647,7 @@ export async function runAutoImprove({
     if (await git('status', '--porcelain')) throw new Error('작업 트리가 깨끗하지 않아 중단합니다.');
     if ((await git('rev-parse', '--abbrev-ref', 'HEAD')) !== 'main') throw new Error('main 브랜치가 아니어서 중단합니다.');
     await pullMain();
-    const api = await createNasClient(env);
+    const api = createNasClient(env);
 
     // 실행 중 새로 등록된 요청도 놓치지 않게 매번 목록을 다시 읽는다.
     const attempted = new Set();
