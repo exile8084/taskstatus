@@ -7,6 +7,7 @@ dist/
 .team/02_ASSESSMENT.md
 .team/02_TASKS.md
 .team/03_REVIEW.md
+.team/progress*.md
 .team/reports/
 .team/logs/
 .team/archive/
@@ -14,6 +15,7 @@ dist/
 .team/prompts/
 .team/commit-msg.txt
 .team/commit-files.txt
+.team/push-pending
 .team/heavy-teams.txt
 
 # Auto-improve runtime lock/data & local secrets

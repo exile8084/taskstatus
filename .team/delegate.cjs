@@ -14,11 +14,16 @@
 //   ---
 //   <prompt text>
 //
-// After the run the prompt is moved to .team/prompts/<time>.md and the output is
-// saved to .team/logs/delegate-<time>.log (both git-ignored). Exit code = claude's.
+// While it runs, every tool call is printed with its time (and logged), so progress is
+// visible; the verification checklist is in .team/progress.md (see CLAUDE.md).
+//
+// After a successful run the prompt is moved to .team/prompts/<time>.md; after a failed
+// one it stays, so the same command can be run again. The output is saved to
+// .team/logs/delegate-<time>.log (both git-ignored). Exit code = claude's.
 const { spawn } = require('child_process');
 const fs = require('fs');
 const path = require('path');
+const readline = require('readline');
 
 const ROOT = path.resolve(__dirname, '..');
 const PROMPT = path.join(__dirname, 'prompt.md');
@@ -54,13 +59,41 @@ fs.mkdirSync(path.join(__dirname, 'logs'), { recursive: true });
 fs.mkdirSync(path.join(__dirname, 'prompts'), { recursive: true });
 const log = fs.createWriteStream(path.join(__dirname, 'logs', `delegate-${stamp}.log`));
 
-const args = ['--model', opts.model, '-p'];
+// A stale checklist from an earlier run must not look like this run's progress.
+fs.rmSync(path.join(__dirname, 'progress.md'), { force: true });
+
+const args = ['--model', opts.model, '-p', '--output-format', 'stream-json', '--verbose'];
 if (opts.allowedTools) args.push('--allowedTools', ...opts.allowedTools.split(/\s+/).filter(Boolean));
+
+const clock = () => new Date().toTimeString().slice(0, 8);
+function emit(line) {
+  process.stdout.write(`${line}\n`);
+  log.write(`${line}\n`);
+}
+// One stream-json line from claude -> short progress line, or the final answer.
+function show(raw) {
+  if (!raw.trim()) return;
+  let ev;
+  try { ev = JSON.parse(raw); } catch { return emit(raw); }
+  if (ev.type === 'assistant') {
+    const indent = ev.parent_tool_use_id ? '  └ ' : '';
+    for (const c of (ev.message && ev.message.content) || []) {
+      if (c.type !== 'tool_use') continue;
+      const i = c.input || {};
+      const what = i.description || i.command || i.file_path || i.pattern || '';
+      emit(`${clock()}  ${indent}${c.name}: ${String(what).replace(/\s+/g, ' ').slice(0, 100)}`);
+    }
+  } else if (ev.type === 'result') {
+    emit(`${clock()}  === 결과${ev.is_error ? ' (오류)' : ''} ===`);
+    emit(ev.result || ev.subtype || '');
+  }
+}
 
 function run(cmd) {
   const child = spawn(cmd, args, { cwd: ROOT, stdio: ['pipe', 'pipe', 'pipe'] });
   child.stdin.end(text);   // prompt via stdin: no quoting or length problems
-  child.stdout.on('data', (d) => { process.stdout.write(d); log.write(d); });
+  emit(`${clock()}  위임 시작 (model: ${opts.model})`);
+  readline.createInterface({ input: child.stdout }).on('line', show);
   child.stderr.on('data', (d) => { process.stderr.write(d); log.write(d); });
   child.on('error', (e) => {
     const home = process.env.USERPROFILE || process.env.HOME || '';
@@ -72,7 +105,8 @@ function run(cmd) {
   });
   child.on('close', (code) => {
     log.end();
-    fs.renameSync(PROMPT, path.join(__dirname, 'prompts', `${stamp}.md`));
+    if (code === 0) fs.renameSync(PROMPT, path.join(__dirname, 'prompts', `${stamp}.md`));
+    else console.error('위임 실패: .team/prompt.md를 남겨 두었습니다. 원인을 해결한 뒤 같은 명령을 다시 실행하세요.');
     process.exit(code === null ? 1 : code);
   });
 }
