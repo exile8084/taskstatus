@@ -19,7 +19,10 @@
 //
 // After a successful run the prompt is moved to .team/prompts/<time>.md; after a failed
 // one it stays, so the same command can be run again. The output is saved to
-// .team/logs/delegate-<time>.log (both git-ignored). Exit code = claude's.
+// .team/logs/delegate-<time>.log (both git-ignored). Exit code = claude's, or 3 when
+// the run was INTERRUPTED: background work still running 30 minutes after the last
+// turn, or no output at all for 10 minutes. Work may then be half done, so the
+// prompt is archived (do not re-run it as is).
 const { spawn } = require('child_process');
 const fs = require('fs');
 const path = require('path');
@@ -28,6 +31,8 @@ const readline = require('readline');
 const ROOT = path.resolve(__dirname, '..');
 const PROMPT = path.join(__dirname, 'prompt.md');
 const MODELS = new Set(['sonnet', 'opus', 'haiku']);
+const BG_WAIT_MS = 30 * 60 * 1000;   // claude -p default is 10 minutes
+const IDLE_MS = 10 * 60 * 1000;
 
 if (!fs.existsSync(PROMPT)) {
   console.error('.team/prompt.md가 없습니다. 위임할 내용을 먼저 이 파일에 쓰세요.');
@@ -89,13 +94,50 @@ function show(raw) {
   }
 }
 
+let interrupted = '';
+function killTree(child) {
+  if (process.platform === 'win32') {
+    spawn('taskkill', ['/pid', String(child.pid), '/T', '/F'], { stdio: 'ignore' });
+  } else {
+    child.kill('SIGTERM');
+  }
+  // Leftover grandchildren must not keep this script waiting on the pipes.
+  setTimeout(() => {
+    child.kill('SIGKILL');
+    child.stdout.destroy();
+    child.stderr.destroy();
+  }, 10000).unref();
+}
+
 function run(cmd) {
-  const child = spawn(cmd, args, { cwd: ROOT, stdio: ['pipe', 'pipe', 'pipe'] });
+  const env = { ...process.env, CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS: String(BG_WAIT_MS) };
+  const child = spawn(cmd, args, { cwd: ROOT, env, stdio: ['pipe', 'pipe', 'pipe'] });
+  let lastOutput = Date.now();
+  const watchdog = setInterval(() => {
+    if (interrupted || Date.now() - lastOutput < IDLE_MS) return;
+    interrupted = `${IDLE_MS / 60000}분 동안 출력이 없어 멈춘 것으로 판단`;
+    killTree(child);
+  }, Math.min(30000, IDLE_MS));
   child.stdin.end(text);   // prompt via stdin: no quoting or length problems
   emit(`${clock()}  위임 시작 (model: ${opts.model})`);
-  readline.createInterface({ input: child.stdout }).on('line', show);
-  child.stderr.on('data', (d) => { process.stderr.write(d); log.write(d); });
+  const ceiling = (s) => {
+    if (/^Background tasks still running .* stopping them/m.test(s)) {
+      interrupted = `백그라운드 작업이 대기 한도 ${BG_WAIT_MS / 60000}분을 넘어 종료됨`;
+    }
+  };
+  readline.createInterface({ input: child.stdout }).on('line', (line) => {
+    lastOutput = Date.now();
+    ceiling(line);
+    show(line);
+  });
+  child.stderr.on('data', (d) => {
+    lastOutput = Date.now();
+    ceiling(String(d));
+    process.stderr.write(d);
+    log.write(d);
+  });
   child.on('error', (e) => {
+    clearInterval(watchdog);
     const home = process.env.USERPROFILE || process.env.HOME || '';
     const alt = path.join(home, '.local', 'bin', process.platform === 'win32' ? 'claude.exe' : 'claude');
     if (e.code === 'ENOENT' && cmd === 'claude' && fs.existsSync(alt)) return run(alt);
@@ -104,6 +146,14 @@ function run(cmd) {
     process.exit(1);
   });
   child.on('close', (code) => {
+    clearInterval(watchdog);
+    if (interrupted) {
+      emit(`${clock()}  === 중단됨: ${interrupted} ===`);
+      emit('작업이 끝나지 않았습니다. 사용자에게 알리고, 같은 프롬프트를 그대로 다시 실행하지 말고 변경 파일과 보고서를 확인한 뒤 남은 일을 새로 위임하세요.');
+      fs.renameSync(PROMPT, path.join(__dirname, 'prompts', `${stamp}.md`));
+      log.end(() => process.exit(3));
+      return;
+    }
     log.end();
     if (code === 0) fs.renameSync(PROMPT, path.join(__dirname, 'prompts', `${stamp}.md`));
     else console.error('위임 실패: .team/prompt.md를 남겨 두었습니다. 원인을 해결한 뒤 같은 명령을 다시 실행하세요.');

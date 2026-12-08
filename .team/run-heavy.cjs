@@ -147,6 +147,8 @@ function runTeam({ name, model }) {
     const logStream = fs.createWriteStream(logPath);
     const env = { ...process.env };
     delete env.CLAUDECODE;
+    // claude -p would stop background subagents after 10 minutes; --timeout bounds the run instead.
+    env.CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS = '0';
 
     const child = spawn(`claude --model ${model} -p`, {
       shell: true,
