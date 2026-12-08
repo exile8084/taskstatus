@@ -1,0 +1,95 @@
+# main push → 빌드·테스트 → dist/ 내용을 deploy 브랜치 루트에 커밋한다.
+#
+# NAS 반영 절차 (Synology, 배포 경로 /volume1/web/taskstatus 는 deploy 브랜치 체크아웃):
+#   cd /volume1/web/taskstatus && git pull origin deploy
+#
+# 주의:
+#   - NAS 에서 `git clean -x` / `git clean -fdx` 절대 금지
+#     (Git 이 무시하는 운영 DB api/data/*.sqlite 가 삭제된다).
+#   - DB 파일과 시크릿은 저장소에 포함하지 않는다.
+#   - deploy 브랜치는 항상 fast-forward 로만 갱신한다(NAS git pull 유지).
+
+name: deploy
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: deploy
+  cancel-in-progress: false
+
+jobs:
+  build-and-deploy:
+    # 수동 실행(workflow_dispatch)으로 다른 브랜치가 배포되지 않게 main 만 허용
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - run: npm ci
+
+      - run: npm run build
+
+      - run: npm test
+
+      - name: Publish dist to deploy branch
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          worktree="$RUNNER_TEMP/deploy"
+
+          # 종료 코드 2 = 브랜치 없음. 그 밖의 실패(네트워크·인증)는 중단한다.
+          status=0
+          git ls-remote --exit-code --heads origin refs/heads/deploy >/dev/null || status=$?
+          if [ "$status" -eq 0 ]; then
+            git fetch --no-tags --depth=1 origin refs/heads/deploy
+            git worktree add -B deploy "$worktree" FETCH_HEAD
+          elif [ "$status" -eq 2 ]; then
+            git worktree add --detach "$worktree"
+            git -C "$worktree" checkout --orphan deploy
+            git -C "$worktree" rm -rf --quiet .
+          else
+            echo "origin/deploy 확인 실패 (exit $status)" >&2
+            exit "$status"
+          fi
+
+          # .git 을 제외한 기존 파일을 지우고 이번 빌드 결과로 교체
+          find "$worktree" -mindepth 1 -maxdepth 1 ! -name .git -exec rm -rf {} +
+          cp -a dist/. "$worktree"/
+
+          # 필수 산출물 확인 (api/data/.htaccess 가 없으면 DB 가 웹에 노출될 수 있다)
+          for file in index.html api/index.php api/data/.htaccess manifest.webmanifest sw.js; do
+            if [ ! -f "$worktree/$file" ]; then
+              echo "배포 산출물 누락: $file" >&2
+              exit 1
+            fi
+          done
+
+          printf '%s\n' \
+            'api/data/*.sqlite' \
+            'api/data/*.sqlite-journal' \
+            'api/data/*.sqlite-wal' \
+            'api/data/*.sqlite-shm' \
+            > "$worktree/.gitignore"
+
+          git -C "$worktree" add -A
+          if git -C "$worktree" diff --cached --quiet; then
+            echo "변경 없음: 배포 커밋을 만들지 않습니다."
+            exit 0
+          fi
+          git -C "$worktree" \
+            -c user.name='github-actions[bot]' \
+            -c user.email='41898282+github-actions[bot]@users.noreply.github.com' \
+            commit -m "Deploy: main $GITHUB_SHA"
+          git -C "$worktree" push origin deploy
