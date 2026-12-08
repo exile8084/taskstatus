@@ -1,0 +1,4 @@
+api/data/*.sqlite
+api/data/*.sqlite-journal
+api/data/*.sqlite-wal
+api/data/*.sqlite-shm
