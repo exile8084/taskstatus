@@ -110,6 +110,7 @@ describe('PHP 7.4 문법', () => {
     for (const name of [
       'ts_load_config_file', 'ts_config_value', 'ts_http_post_json', 'ts_normalize_generated_title',
       'ts_generate_feedback_title', 'ts_send_feedback_webhook', 'ts_to_feedback', 'ts_action_feedbacks',
+      'ts_webhook_token', 'ts_request_webhook_token', 'ts_webhook_token_matches',
       'ts_action_feedback_create', 'ts_action_feedback_delete', 'ts_action_feedback_update_status',
     ]) {
       assert.ok(code.includes(`function ${name}(`), name);
@@ -286,6 +287,67 @@ describe('dev-server.mjs ↔ index.php ↔ 계약 동기화', () => {
       const order = [generate, tx, send].map((s) => body.indexOf(s));
       assert.ok(order.every((i) => i >= 0), String(order));
       assert.deepEqual(order, [...order].sort((a, b) => a - b));
+    }
+  });
+
+  test('토큰 인증 허용 목록은 두 백엔드에서 정확히 같은 2개', () => {
+    const names = (text) => [...text.matchAll(/'([^']*)'/g)].map((m) => m[1]);
+    const nodeList = node.match(/const WEBHOOK_TOKEN_ACTIONS = \[([^\]]*)\];/)[1];
+    const phpList = php.match(/\$GLOBALS\['TS_WEBHOOK_TOKEN_ACTIONS'\] = array\(([^)]*)\);/)[1];
+    assert.deepEqual(names(nodeList), ['feedbacks', 'feedback_update_status']);
+    assert.deepEqual(names(phpList), names(nodeList));
+    // 선언 1회 + 인증 분기 1회. 다른 곳에서 목록을 바꾸거나 쓰지 않는다.
+    assert.equal(node.match(/\bWEBHOOK_TOKEN_ACTIONS\b/g).length, 2);
+    assert.equal(php.match(/\bTS_WEBHOOK_TOKEN_ACTIONS\b/g).length, 2);
+    assert.ok(node.includes('if (WEBHOOK_TOKEN_ACTIONS.includes(actionName) && webhookTokenMatches(req)) {'));
+    assert.ok(
+      php.includes("if (in_array($actionName, $GLOBALS['TS_WEBHOOK_TOKEN_ACTIONS'], true) && ts_webhook_token_matches()) {"),
+    );
+    // 정의 1회 + 호출 1회
+    assert.equal(node.match(/\bwebhookTokenMatches\(/g).length, 2);
+    assert.equal(php.match(/\bts_webhook_token_matches\(/g).length, 2);
+  });
+
+  test('토큰 비교: 빈 값 선검사 후 타이밍 안전 비교, 같은 토큰 출처', () => {
+    const nodeMatch = node.match(/function webhookTokenMatches\(req\) \{([\s\S]*?)\n\}\n/)[1];
+    for (const fragment of [
+      "req.headers['x-webhook-token']", "given === ''", "envValue('AUTO_IMPROVE_WEBHOOK_TOKEN')", "expected === ''",
+      "createHash('sha256')", 'crypto.timingSafeEqual(',
+    ]) {
+      assert.ok(nodeMatch.includes(fragment), fragment);
+    }
+    assert.ok(nodeMatch.indexOf("expected === ''") < nodeMatch.indexOf('timingSafeEqual'));
+    assert.doesNotMatch(nodeMatch, /given\s*[!=]==?\s*expected/);
+
+    const body = (name) => php.match(new RegExp(`function ${name}\\(\\)\\n\\{([\\s\\S]*?)\\n\\}\\n`))[1];
+    const phpMatch = body('ts_webhook_token_matches');
+    for (const fragment of ["$given === ''", "$expected === ''", 'return hash_equals($expected, $given);']) {
+      assert.ok(phpMatch.includes(fragment), fragment);
+    }
+    assert.ok(phpMatch.indexOf("$expected === ''") < phpMatch.indexOf('hash_equals'));
+    assert.doesNotMatch(phpMatch, /\$given\s*[!=]==?\s*\$expected/);
+
+    const request = body('ts_request_webhook_token');
+    for (const fragment of [
+      "$_SERVER['HTTP_X_WEBHOOK_TOKEN']", 'is_string(', "function_exists('getallheaders')",
+      "strcasecmp((string)$name, 'X-Webhook-Token') === 0",
+    ]) {
+      assert.ok(request.includes(fragment), fragment);
+    }
+    assert.ok(request.indexOf('HTTP_X_WEBHOOK_TOKEN') < request.indexOf('getallheaders'));
+
+    assert.ok(
+      body('ts_webhook_token').includes(
+        "ts_config_value(ts_load_config_file('webhook.php'), 'token', 'AUTO_IMPROVE_WEBHOOK_TOKEN')",
+      ),
+    );
+    assert.match(php, /function ts_send_feedback_webhook\([^)]*\)\n\{[^}]*?\$token = ts_webhook_token\(\);/);
+  });
+
+  test('토큰으로 열리는 핸들러는 사용자 정보(ctx)를 참조하지 않는다', () => {
+    for (const name of ['feedbacks', 'feedback_update_status']) {
+      assert.doesNotMatch(phpFunction(name), /\$ctx\b/, `index.php ${name}`);
+      assert.doesNotMatch(nodeFunction(name), /\bctx\b/, `dev-server ${name}`);
     }
   });
 

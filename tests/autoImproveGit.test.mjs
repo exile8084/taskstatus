@@ -12,6 +12,7 @@ import { pathToFileURL } from 'node:url';
 import { runAutoImprove } from '../scripts/auto-improve/auto-improve.mjs';
 import { ROOT, startServer } from './helpers/server.mjs';
 
+const TOKEN = 'qa-git-webhook-token';
 const sandbox = fs.mkdtempSync(path.join(os.tmpdir(), 'taskstatus-autogit-'));
 const emptyConfig = path.join(sandbox, 'gitconfig');
 fs.writeFileSync(emptyConfig, '');
@@ -98,7 +99,7 @@ describe('자동 처리 + 실제 git (임시 저장소)', () => {
   let server;
   let admin;
   before(async () => {
-    server = await startServer();
+    server = await startServer({ env: { AUTO_IMPROVE_WEBHOOK_TOKEN: TOKEN } });
     admin = await server.loginAdmin();
   });
   after(async () => {
@@ -122,8 +123,7 @@ describe('자동 처리 + 실제 git (임시 저장소)', () => {
 
   const settings = () => ({
     NAS_API_URL: `${server.base}/api/index.php`,
-    NAS_ADMIN_NAME: '관리자',
-    NAS_ADMIN_PIN: '0000',
+    AUTO_IMPROVE_WEBHOOK_TOKEN: TOKEN,
     NAS_SSH_HOST: 'mock-nas',
     AGY_CMD: 'mock-agy',
     CLAUDE_CMD: 'mock-claude',

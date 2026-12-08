@@ -7,7 +7,7 @@ import path from 'node:path';
 import { after, before, describe, test } from 'node:test';
 import { DatabaseSync } from 'node:sqlite';
 import { pathToFileURL } from 'node:url';
-import { ERRORS, FEEDBACK_STATUSES, SHAPES, TIME_RE } from './helpers/contract.mjs';
+import { ACTIONS, ERRORS, FEEDBACK_STATUSES, SHAPES, TIME_RE } from './helpers/contract.mjs';
 import { SCHEMA_V1_SQL } from './helpers/schema-v1.mjs';
 import { ROOT, startServer } from './helpers/server.mjs';
 
@@ -329,6 +329,168 @@ async function waitFor(check, timeoutMs = 3000) {
     await settle(20);
   }
 }
+
+describe('X-Webhook-Token 인증', () => {
+  const TOKEN = 'qa-shared-token-0123456789';
+  const ALLOWED = ['feedbacks', 'feedback_update_status'];
+  const header = (value = TOKEN) => ({ 'X-Webhook-Token': value });
+  let c;
+  let member;
+  let item;
+  before(async () => {
+    c = await setup({ env: { AUTO_IMPROVE_WEBHOOK_TOKEN: TOKEN } });
+    member = await c.makeSession('토큰일반');
+    item = await c.create({ title: '원제목', content: '토큰 대상' }, member.cookie);
+  });
+  after(async () => {
+    await c?.s.stop();
+  });
+
+  const listBy = (headers, cookie) => c.s.request('feedbacks', { headers, cookie });
+  const updateBy = (headers, cookie, body = {}) =>
+    c.s.request('feedback_update_status', { headers, cookie, body: { feedback_id: item.id, status: 'rejected', ...body } });
+  const current = async () => (await c.list()).find((f) => f.id === item.id);
+
+  test('일치: 세션 없이 목록 조회·상태 갱신 200, 세션 쿠키 발급 없음', async () => {
+    const res = await listBy(header());
+    assert.deepEqual(expectOk(res).feedbacks, await c.list());
+    assert.deepEqual(res.headers.getSetCookie(), []);
+    const updated = await updateBy(header(), undefined, {
+      status: 'done', ai_note: '메모', commit_sha: 'abcdef1', title: '새제목',
+    });
+    const { feedback } = expectOk(updated);
+    assert.deepEqual(updated.headers.getSetCookie(), []);
+    assert.deepEqual(Object.keys(feedback), SHAPES.Feedback);
+    assert.deepEqual(
+      [feedback.status, feedback.ai_note, feedback.commit_sha, feedback.title, feedback.created_by],
+      ['done', '메모', 'abcdef1', '새제목', member.user.id],
+    );
+    assert.deepEqual(await current(), feedback);
+  });
+
+  test('일치: 헤더 이름 대소문자 무관, 위조 쿠키가 있어도 200', async () => {
+    expectOk(await listBy({ 'x-webhook-token': TOKEN }));
+    expectOk(await listBy({ 'X-WEBHOOK-TOKEN': TOKEN }));
+    expectOk(await listBy(header(), `taskstatus_session=${'f'.repeat(64)}`));
+  });
+
+  test('일치해도 메서드·필드 검증·not_found 는 그대로', async () => {
+    expectError(await c.s.request('feedbacks', { headers: header(), body: {} }), 'method_not_allowed', undefined);
+    expectError(await c.s.request('feedback_update_status', { headers: header() }), 'method_not_allowed', undefined);
+    expectError(await updateBy(header(), undefined, { status: 'bad' }), 'validation_error', 'status');
+    expectError(await updateBy(header(), undefined, { feedback_id: 999999 }), 'not_found', 'feedback_id');
+  });
+
+  test('불일치·빈 값·부분 값·헤더 없음·다른 위치의 토큰은 401, 변경 없음', async () => {
+    const before = await current();
+    const cases = [
+      {}, header(''), header('wrong'), header(TOKEN.slice(0, -1)), header(`${TOKEN}x`), header(TOKEN.toUpperCase()),
+      header(`${TOKEN}, ${TOKEN}`), header(`Bearer ${TOKEN}`), { Authorization: `Bearer ${TOKEN}` },
+      { 'X-Webhook-Tokens': TOKEN }, { Cookie: `X-Webhook-Token=${TOKEN}` },
+    ];
+    for (const headers of cases) {
+      expectError(await listBy(headers), 'unauthorized', undefined);
+      expectError(await updateBy(headers), 'unauthorized', undefined);
+    }
+    expectError(await c.s.request(`feedbacks&token=${TOKEN}&X-Webhook-Token=${TOKEN}`), 'unauthorized', undefined);
+    expectError(await updateBy({}, undefined, { token: TOKEN, 'X-Webhook-Token': TOKEN }), 'unauthorized', undefined);
+    assert.deepEqual(await current(), before);
+  });
+
+  test('일치해도 허용 2개 외 모든 로그인 action 은 401, 데이터 불변', async () => {
+    const others = Object.entries(ACTIONS).filter(([name, [, perm]]) => perm !== 'public' && !ALLOWED.includes(name));
+    for (const name of ['me', 'admin_users', 'feedback_create', 'feedback_delete']) {
+      assert.ok(others.some(([other]) => other === name), name);
+    }
+    const before = await c.list();
+    for (const [name, [method]] of others) {
+      const body =
+        method === 'POST'
+          ? { feedback_id: item.id, user_id: member.user.id, content: 'x', name: 'x', pin: '1234' }
+          : undefined;
+      const res = await c.s.request(name, { headers: header(), body });
+      assert.equal(res.status, 401, `${name}: ${res.text}`);
+      assert.equal(res.json.error.code, 'unauthorized', name);
+    }
+    assert.deepEqual(await c.list(), before);
+    assert.ok(await c.s.userIdByName('토큰일반'), '사용자 유지');
+  });
+
+  test('일치해도 허용 밖 action 의 세션 권한은 넓어지지 않는다', async () => {
+    expectError(await c.s.request('admin_users', { headers: header(), cookie: member.cookie }), 'forbidden', undefined);
+    const adminItem = await c.create({ content: '관리자 글' });
+    expectError(
+      await c.s.request('feedback_delete', { headers: header(), cookie: member.cookie, body: { feedback_id: adminItem.id } }),
+      'forbidden',
+      undefined,
+    );
+    assert.equal(expectOk(await c.s.request('me', { headers: header(), cookie: member.cookie })).user.id, member.user.id);
+  });
+
+  test('불일치면 세션으로 폴백: 관리자 200, 일반 사용자는 목록 200·상태 갱신 403', async () => {
+    expectOk(await listBy(header('wrong'), c.admin.cookie));
+    expectOk(await updateBy(header('wrong'), c.admin.cookie));
+    expectOk(await listBy(header('wrong'), member.cookie));
+    const before = await current();
+    for (const headers of [header('wrong'), header(''), {}]) {
+      expectError(await updateBy(headers, member.cookie, { status: 'done' }), 'forbidden', undefined);
+    }
+    assert.deepEqual(await current(), before);
+  });
+
+  test('일치 + 일반 세션: 토큰 권한이 우선', async () => {
+    assert.equal(expectOk(await updateBy(header(), member.cookie, { status: 'in_progress' })).feedback.status, 'in_progress');
+  });
+
+  for (const [name, env] of [['미설정', {}], ['빈 문자열', { AUTO_IMPROVE_WEBHOOK_TOKEN: '' }]]) {
+    test(`서버 토큰 ${name}: 헤더가 있든 비었든 401, 세션 인증은 정상`, async () => {
+      const off = await setup({ env });
+      try {
+        const target = await off.create({ content: 'a' });
+        for (const headers of [{}, header(''), header(), header('undefined'), header('null')]) {
+          expectError(await off.s.request('feedbacks', { headers }), 'unauthorized', undefined);
+          expectError(
+            await off.s.request('feedback_update_status', { headers, body: { feedback_id: target.id, status: 'done' } }),
+            'unauthorized',
+            undefined,
+          );
+        }
+        assert.equal((await off.list())[0].status, 'open');
+        expectOk(await off.s.request('feedbacks', { headers: header(), cookie: off.admin.cookie }));
+      } finally {
+        await off.s.stop();
+      }
+    });
+  }
+
+  test('비ASCII 서버 토큰은 UTF-8 바이트로 비교 (PHP hash_equals 와 동일)', async () => {
+    const secret = 'qa-토큰-값';
+    const utf = await setup({ env: { AUTO_IMPROVE_WEBHOOK_TOKEN: secret } });
+    try {
+      expectOk(await utf.s.request('feedbacks', { headers: header(Buffer.from(secret, 'utf8').toString('latin1')) }));
+      expectError(await utf.s.request('feedbacks', { headers: header('qa--') }), 'unauthorized', undefined);
+    } finally {
+      await utf.s.stop();
+    }
+  });
+
+  test('토큰으로 open 재변경하면 재개 웹훅 발신', async () => {
+    const hook = await mockWebhook();
+    const w = await setup({ env: { AUTO_IMPROVE_WEBHOOK_URL: hook.url, AUTO_IMPROVE_WEBHOOK_TOKEN: TOKEN } });
+    try {
+      const target = await w.create({ content: 'a' });
+      await waitFor(() => hook.requests.length === 1);
+      expectOk(
+        await w.s.request('feedback_update_status', { headers: header(), body: { feedback_id: target.id, status: 'open' } }),
+      );
+      await waitFor(() => hook.requests.length === 2);
+      assert.deepEqual(JSON.parse(hook.requests[1].body), { event: 'feedback_reopened', feedback_id: target.id });
+    } finally {
+      await w.s.stop();
+      await hook.close();
+    }
+  });
+});
 
 describe('자동 처리 웹훅', () => {
   test('등록·open 재변경 때만 POST, 토큰 헤더·본문', async () => {

@@ -337,6 +337,41 @@ describe('이메일', () => {
 // ---------------------------------------------------------------------------
 const START_SHA = '1'.repeat(40);
 const COMMIT_SHA = '2'.repeat(40);
+const NAS_TOKEN = 'qa-nas-webhook-token-0123456789';
+
+/** runAutoImprove 1회 실행. 콘솔 출력과 NAS 로 나간 fetch 를 모은다. */
+async function runCaptured(options) {
+  const output = [];
+  const requests = [];
+  const original = { log: console.log, error: console.error, fetch: globalThis.fetch };
+  console.log = (...args) => output.push(args.join(' '));
+  console.error = (...args) => output.push(args.join(' '));
+  globalThis.fetch = (url, init = {}) => {
+    requests.push({
+      action: new URL(url).searchParams.get('action'),
+      headers: { ...init.headers },
+      redirect: init.redirect,
+    });
+    return original.fetch(url, init);
+  };
+  try {
+    const code = await runAutoImprove(options);
+    return { code, requests, output: output.join('\n') };
+  } finally {
+    console.log = original.log;
+    console.error = original.error;
+    globalThis.fetch = original.fetch;
+  }
+}
+
+const nasEnv = (url, extra = {}) => ({
+  NAS_API_URL: url,
+  NAS_SSH_HOST: 'mock-nas',
+  AUTO_IMPROVE_WEBHOOK_TOKEN: NAS_TOKEN,
+  AGY_CMD: 'mock-agy',
+  CLAUDE_CMD: 'mock-claude',
+  ...extra,
+});
 
 /** git·agy·claude·npm·ssh 를 모두 흉내 낸다. 실제 프로세스는 만들지 않는다. */
 function fakeRunner({ decision = 'safe', changed = ['src/App.tsx'], failOn = () => false } = {}) {
@@ -368,7 +403,7 @@ describe('처리 흐름', () => {
   let server;
   let admin;
   before(async () => {
-    server = await startServer();
+    server = await startServer({ env: { AUTO_IMPROVE_WEBHOOK_TOKEN: NAS_TOKEN } });
     admin = await server.loginAdmin();
   });
   after(async () => {
@@ -388,38 +423,147 @@ describe('처리 흐름', () => {
     const root = fs.mkdtempSync(path.join(os.tmpdir(), 'taskstatus-auto-'));
     const runner = fakeRunner(runnerOptions);
     const mails = [];
-    const original = console.log;
-    console.log = () => {};
-    let code;
-    let error;
-    try {
-      code = await runAutoImprove({
-        root,
-        env: {
-          NAS_API_URL: `${server.base}/api/index.php`,
-          NAS_ADMIN_NAME: '관리자',
-          NAS_ADMIN_PIN: '0000',
-          NAS_SSH_HOST: 'mock-nas',
-          AGY_CMD: 'mock-agy',
-          CLAUDE_CMD: 'mock-claude',
-        },
-        run: runner.run,
-        mail: async (message) => {
-          mails.push(message);
-          return { ok: true };
-        },
-        sleep: async () => {},
-      });
-    } catch (caught) {
-      error = caught;
-    } finally {
-      console.log = original;
-    }
+    const { code, requests, output } = await runCaptured({
+      root,
+      env: nasEnv(`${server.base}/api/index.php`),
+      run: runner.run,
+      mail: async (message) => {
+        mails.push(message);
+        return { ok: true };
+      },
+      sleep: async () => {},
+    });
     const lockLeft = fs.existsSync(path.join(root, '.dev-data', 'auto-improve.lock'));
     fs.rmSync(root, { recursive: true, force: true });
     const stored = (await api('feedbacks')).feedbacks.find((f) => f.id === feedback.id);
-    return { id: feedback.id, code, error, stored, mails, runner, lockLeft };
+    return { id: feedback.id, code, requests, output, stored, mails, runner, lockLeft };
   }
+
+  test('NAS 요청은 두 action 만, 매번 X-Webhook-Token 전송, 쿠키·로그인 없음, 리다이렉트 거부', async () => {
+    const r = await runOne();
+    assert.equal(r.code, 0);
+    assert.deepEqual([...new Set(r.requests.map((q) => q.action))].sort(), ['feedback_update_status', 'feedbacks']);
+    // reviewing → title → in_progress → done
+    assert.equal(r.requests.filter((q) => q.action === 'feedback_update_status').length, 4);
+    for (const q of r.requests) {
+      assert.equal(q.headers['X-Webhook-Token'], NAS_TOKEN, q.action);
+      assert.ok(!Object.keys(q.headers).some((name) => /^(cookie|authorization)$/i.test(name)), q.action);
+      assert.equal(q.redirect, 'error');
+    }
+    assert.ok(!r.output.includes(NAS_TOKEN), '콘솔에 토큰 미노출');
+  });
+
+  test('검토 필요 메일·처리 메모에 토큰이 들어가지 않는다', async () => {
+    const r = await runOne({ failOn: (c) => c === 'mock-claude' });
+    assert.equal(r.mails.length, 1);
+    assert.ok(!JSON.stringify(r.mails).includes(NAS_TOKEN));
+    assert.ok(!r.stored.ai_note.includes(NAS_TOKEN));
+  });
+
+  /** open 요청 1건을 둔 채 실패해야 하는 설정으로 실행한다. */
+  async function runFailing(extraEnv, url = `${server.base}/api/index.php`) {
+    for (const item of (await api('feedbacks')).feedbacks) await api('feedback_delete', { feedback_id: item.id });
+    const { feedback } = await api('feedback_create', { content: '상태가 바뀌면 안 된다' });
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'taskstatus-auto-'));
+    const runner = fakeRunner();
+    const mails = [];
+    try {
+      const result = await runCaptured({
+        root,
+        env: nasEnv(url, extraEnv),
+        run: runner.run,
+        mail: async (message) => (mails.push(message), { ok: true }),
+        sleep: async () => {},
+      });
+      assert.equal(result.code, 1, result.output);
+      assert.equal(mails.length, 0);
+      assert.ok(!fs.existsSync(path.join(root, '.dev-data', 'auto-improve.lock')), 'lock 해제');
+      assert.ok(!runner.calls.some((c) => ['mock-agy', 'mock-claude', 'ssh'].includes(c[0])));
+      assert.equal((await api('feedbacks')).feedbacks.find((f) => f.id === feedback.id).status, 'open');
+      return { ...result, runner };
+    } finally {
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  }
+
+  for (const [name, value] of [['미설정', undefined], ['빈 값', '']]) {
+    test(`토큰 ${name}: 이전 PIN 설정이 있어도 요청·git 실행 없이 설정 누락으로 실패`, async () => {
+      const r = await runFailing({ AUTO_IMPROVE_WEBHOOK_TOKEN: value, NAS_ADMIN_NAME: '관리자', NAS_ADMIN_PIN: '0000' });
+      assert.match(r.output, /설정 누락: AUTO_IMPROVE_WEBHOOK_TOKEN/);
+      assert.equal(r.requests.length, 0);
+      assert.equal(r.runner.calls.length, 0);
+    });
+  }
+
+  test('토큰 불일치: 401 1회 후 재시도·로그인 없이 중단, 원인 안내, 토큰 미노출', async () => {
+    const wrong = 'qa-wrong-token-value';
+    const r = await runFailing({ AUTO_IMPROVE_WEBHOOK_TOKEN: wrong });
+    assert.deepEqual(r.requests.map((q) => q.action), ['feedbacks']);
+    assert.match(r.output, /NAS API feedbacks 실패 \(HTTP 401, unauthorized\): 토큰 인증 실패/);
+    assert.ok(!r.output.includes(wrong) && !r.output.includes(NAS_TOKEN));
+  });
+
+  for (const [name, value] of [['줄바꿈', 'qa-secret\nvalue'], ['비ASCII', 'qa-secret-토큰']]) {
+    test(`${name} 토큰: 요청 전에 중단, 값 미노출`, async () => {
+      const r = await runFailing({ AUTO_IMPROVE_WEBHOOK_TOKEN: value });
+      assert.equal(r.requests.length, 0);
+      assert.match(r.output, /사용할 수 없는 문자/);
+      assert.ok(!r.output.includes('qa-secret'));
+    });
+  }
+
+  test('리다이렉트 응답: 따라가지 않고 중단, 대상 서버에 토큰 미전달', async () => {
+    const received = [];
+    const listen = async (handler) => {
+      const s = http.createServer(handler);
+      await new Promise((resolve) => s.listen(0, '127.0.0.1', resolve));
+      return s;
+    };
+    const target = await listen((req, res) => {
+      received.push(req.headers);
+      res.end('{"ok":true,"feedbacks":[]}');
+    });
+    const redirector = await listen((req, res) => {
+      res.writeHead(302, { Location: `http://127.0.0.1:${target.address().port}/api/index.php` }).end();
+    });
+    try {
+      const r = await runFailing({}, `http://127.0.0.1:${redirector.address().port}/api/index.php`);
+      assert.equal(received.length, 0);
+      assert.ok(!r.output.includes(NAS_TOKEN));
+    } finally {
+      for (const s of [target, redirector]) {
+        s.closeAllConnections();
+        s.close();
+      }
+    }
+  });
+
+  test('자식 프로세스 환경에 토큰·이전 PIN·SMTP 비밀번호가 넘어가지 않는다', async () => {
+    const keys = ['AUTO_IMPROVE_WEBHOOK_TOKEN', 'NAS_ADMIN_PIN', 'SMTP_PASS'];
+    const saved = Object.fromEntries(keys.map((key) => [key, process.env[key]]));
+    for (const key of keys) process.env[key] = 'qa-leak';
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'taskstatus-auto-'));
+    const seen = [];
+    try {
+      await runCaptured({
+        root,
+        env: nasEnv(`${server.base}/api/index.php`),
+        run: async (command, args, options) => {
+          seen.push(options.env);
+          return { code: 1, stdout: '', stderr: '' };
+        },
+        mail: async () => ({ ok: true }),
+      });
+      assert.ok(seen.length > 0);
+      for (const env of seen) for (const key of keys) assert.equal(env[key], undefined, key);
+    } finally {
+      for (const key of keys) {
+        if (saved[key] === undefined) delete process.env[key];
+        else process.env[key] = saved[key];
+      }
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  });
 
   const rolledBack = (runner) => {
     assert.ok(runner.has('git', 'reset', '--hard', START_SHA), '시작 SHA 로 reset');
@@ -524,7 +668,8 @@ describe('launchd·배포 정적 검사', () => {
       assert.doesNotMatch(code, /'clean',\s*'-\w*x|git clean -\w*x/i, file);
     }
     const sample = parseEnv(read('scripts/auto-improve/.env.example'));
-    for (const key of ['NAS_ADMIN_PIN', 'SMTP_PASS', 'AUTO_IMPROVE_WEBHOOK_TOKEN']) assert.equal(sample[key], '', key);
+    for (const key of ['SMTP_PASS', 'AUTO_IMPROVE_WEBHOOK_TOKEN']) assert.equal(sample[key], '', key);
+    assert.doesNotMatch(read('scripts/auto-improve/.env.example'), /NAS_ADMIN_/);
     assert.equal(sample.AUTO_IMPROVE_PORT, '8789');
   });
 
