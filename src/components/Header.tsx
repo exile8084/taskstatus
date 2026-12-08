@@ -3,7 +3,7 @@ import type { UserDetail } from '../types';
 import { ui } from '../ui';
 import { HammerButton } from './HammerButton';
 
-export type View = 'board' | 'admin';
+export type View = 'projects' | 'board' | 'admin';
 
 type Props = {
   user: UserDetail;
@@ -14,7 +14,7 @@ type Props = {
 };
 
 export function Header({ user, view, onViewChange, onChangePin, onLogout }: Props) {
-  const views: View[] = user.is_admin ? ['board', 'admin'] : ['board'];
+  const views: View[] = user.is_admin ? ['projects', 'board', 'admin'] : ['projects', 'board'];
   return (
     <header className="border-b border-slate-200 bg-white">
       <div className="mx-auto flex max-w-6xl flex-wrap items-center gap-x-4 gap-y-2 px-3 py-2">
@@ -22,7 +22,7 @@ export function Header({ user, view, onViewChange, onChangePin, onLogout }: Prop
           <h1 className="text-lg font-bold">{PHRASES.appName}</h1>
           <HammerButton slot="header" />
         </div>
-        <nav className="flex gap-2" aria-label={PHRASES.header.navLabel}>
+        <nav className="flex min-w-0 max-w-full gap-2 overflow-x-auto" aria-label={PHRASES.header.navLabel}>
           {views.map((item) => (
             <button
               key={item}

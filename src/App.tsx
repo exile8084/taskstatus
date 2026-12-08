@@ -5,6 +5,7 @@ import { Header, type View } from './components/Header';
 import { LoadState } from './components/LoadState';
 import { LoginView } from './components/LoginView';
 import { PinChangeModal } from './components/PinChangeModal';
+import { ProjectView } from './components/ProjectView';
 import { TeamBoard } from './components/TeamBoard';
 import { useToast } from './components/Toast';
 import type { UserDetail } from './types';
@@ -14,12 +15,12 @@ export function App() {
   // undefined: 확인 중, null: 로그아웃 상태
   const [user, setUser] = useState<UserDetail | null | undefined>(undefined);
   const [bootError, setBootError] = useState('');
-  const [view, setView] = useState<View>('board');
+  const [view, setView] = useState<View>('projects');
   const [pinOpen, setPinOpen] = useState(false);
 
   const signOutLocally = useCallback(() => {
     setUser(null);
-    setView('board');
+    setView('projects');
     setPinOpen(false);
   }, []);
 
@@ -61,7 +62,7 @@ export function App() {
   if (user === undefined) return <LoadState error={bootError} onRetry={boot} />;
   if (user === null) return <LoginView onLogin={setUser} />;
 
-  const activeView: View = user.is_admin ? view : 'board';
+  const activeView: View = view === 'admin' && !user.is_admin ? 'projects' : view;
 
   return (
     <>
@@ -78,8 +79,10 @@ export function App() {
       <main className="mx-auto w-full max-w-6xl px-3 py-3">
         {activeView === 'admin' ? (
           <AdminView currentUserId={user.id} onSelfChanged={refreshMe} />
-        ) : (
+        ) : activeView === 'board' ? (
           <TeamBoard user={user} onForbidden={refreshMe} />
+        ) : (
+          <ProjectView user={user} onForbidden={refreshMe} />
         )}
       </main>
       {pinOpen && <PinChangeModal onClose={() => setPinOpen(false)} />}

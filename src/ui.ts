@@ -1,3 +1,5 @@
+import type { PartTeamStatus } from './partStatus';
+
 /** 공통 Tailwind 클래스 묶음 */
 const button =
   'inline-flex min-h-9 items-center justify-center gap-1 rounded-md px-3 py-1.5 text-sm font-medium disabled:opacity-50';
@@ -16,6 +18,22 @@ export const ui = {
   tab: 'shrink-0 rounded-full border px-3 py-1.5 text-sm font-medium',
   tabActive: 'border-blue-600 bg-blue-600 text-white',
   tabIdle: 'border-slate-300 bg-white text-slate-700 hover:bg-slate-50',
+};
+
+/** 상태별 전구 색 (not_started 는 꺼짐) */
+export const STATUS_BULB: Record<PartTeamStatus, string> = {
+  not_started: 'bg-gray-300',
+  in_progress: 'bg-blue-500',
+  paused: 'bg-amber-500',
+  done: 'bg-green-500',
+};
+
+/** 집계 상태별 파트 카드 배경·테두리 */
+export const STATUS_PART: Record<PartTeamStatus, string> = {
+  not_started: 'bg-gray-50 border-gray-300',
+  in_progress: 'bg-blue-50 border-blue-300',
+  paused: 'bg-amber-50 border-amber-300',
+  done: 'bg-green-50 border-green-300',
 };
 
 export const PIN_PATTERN = /^[0-9]{4,6}$/;

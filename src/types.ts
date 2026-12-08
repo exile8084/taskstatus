@@ -1,3 +1,5 @@
+import type { PartTeamStatus } from './partStatus';
+
 export type Department = {
   id: number;
   name: string;
@@ -35,4 +37,61 @@ export type Team = {
   updated_at: string;
 };
 
-export type ApiError = { code: string; message: string; field?: string; details?: Record<string, number> };
+export type { PartTeamStatus } from './partStatus';
+
+export type Project = {
+  id: number;
+  department_id: number;
+  department_name: string;
+  name: string;
+  description: string;
+  is_secret: boolean;
+  sort_order: number;
+  created_by: number | null;
+  part_count: number;
+  created_at: string;
+  updated_at: string;
+};
+
+export type Part = {
+  id: number;
+  project_id: number;
+  name: string;
+  description: string;
+  pos_x: number;
+  pos_y: number;
+  sort_order: number;
+  created_at: string;
+  updated_at: string;
+};
+
+export type PartEdge = { id: number; project_id: number; from_part_id: number; to_part_id: number; created_at: string };
+
+export type PartTeam = {
+  part_id: number;
+  team_id: number;
+  status: PartTeamStatus;
+  updated_by: number | null;
+  updated_at: string;
+  created_at: string;
+};
+
+export type TeamBrief = {
+  id: number;
+  department_id: number;
+  name: string;
+  leader_user_id: number | null;
+  leader_name: string | null;
+  sort_order: number;
+};
+
+export type ProjectDetail = {
+  project: Project;
+  parts: Part[];
+  edges: PartEdge[];
+  part_teams: PartTeam[];
+  teams: TeamBrief[];
+  departments: DepartmentBrief[];
+};
+
+export type ApiError ={ code: string; message: string; field?: string; details?: Record<string, number> };

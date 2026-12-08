@@ -9,3 +9,11 @@ export const PERMISSION_KEYS = [
 ] as const;
 
 export type PermissionKey = (typeof PERMISSION_KEYS)[number];
+
+/** 파트·팀 전구 상태 변경 권한: 관리자 또는 해당 팀의 팀장 (서버 part_team_status 판정과 동일). */
+export function canChangePartTeamStatus(
+  user: { id: number; is_admin: boolean },
+  team: { leader_user_id: number | null },
+): boolean {
+  return user.is_admin || team.leader_user_id === user.id;
+}

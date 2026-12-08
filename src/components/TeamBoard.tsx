@@ -22,6 +22,7 @@ import { MemberPool } from './MemberPool';
 import { NameModal } from './NameModal';
 import { TeamCard } from './TeamCard';
 import { useToast } from './Toast';
+import { POLL_INTERVAL_MS, usePolling } from '../usePolling';
 
 type Board = { departments: Department[]; users: UserSummary[]; teams: Team[] };
 type Dialog = { type: 'create'; departmentId: number } | { type: 'rename' | 'delete'; team: Team } | null;
@@ -65,6 +66,17 @@ export function TeamBoard({ user, onForbidden }: Props) {
     void reload();
   }, [reload]);
 
+  // 다른 사용자의 변경을 주기적으로 조용히 반영 (드래그·모달·변경 요청 중에는 건너뜀)
+  const { markMutation } = usePolling(
+    async (isStale) => {
+      if (!board) return;
+      const result = await api.board();
+      if (isStale()) return;
+      setBoard({ departments: result.departments, users: result.users, teams: result.teams });
+    },
+    { intervalMs: POLL_INTERVAL_MS, paused: draggingUserId !== null || dialog !== null || busyTeams.size > 0 },
+  );
+
   const sensors = useSensors(
     useSensor(MousePenSensor, { activationConstraint: { distance: 6 } }),
     useSensor(TouchSensor, { activationConstraint: { delay: 200, tolerance: 5 } }),
@@ -100,6 +112,7 @@ export function TeamBoard({ user, onForbidden }: Props) {
   };
 
   const runOnTeam = async (teamId: number, task: () => Promise<{ team: Team }>) => {
+    markMutation();
     setBusyTeams((set) => new Set(set).add(teamId));
     try {
       replaceTeam((await task()).team);
@@ -123,6 +136,7 @@ export function TeamBoard({ user, onForbidden }: Props) {
 
   /** 모달 안에서 실행하는 작업: 오류는 모달에 표시하도록 다시 던진다. */
   const runInModal = async (task: () => Promise<void>) => {
+    markMutation();
     try {
       await task();
       setDialog(null);
