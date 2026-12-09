@@ -66,6 +66,7 @@ trigger: always_on
 
 ## 3. `TODO.md` 운영 규칙
 - 보류·후속 작업의 추가·조회·삭제·착수는 `/todo` 스킬(`.agents/skills/todo/SKILL.md`)로 일원화해 관리한다.
+- 직접 테스트하며 발견한 최근 작업(마지막 `/final-review` 완료 작업)에 대한 피드백은 `/fb` 스킬(`.agents/skills/fb/SKILL.md`)로 `.team/FEEDBACK.md`에 쌓고, `/fb plan`으로 `/plan`에, `/fb todo`로 `TODO.md`에 넘긴다.
 - 당장 처리할 일이 아닌 후속·보류·확인 작업이나 부장/팀장이 보고한 `[TODO 후보]`는 `TODO.md`에 기록해 두었다가 다음 작업 시 일괄 처리한다.
 - 해결된 항목은 완료 표시로 남기지 않고 `TODO.md`에서 삭제한다.
 - **`TODO.md`가 할 일의 정본이다.** 세션 시작 때 `[작업일지 맥락]`으로 받은 현황(작업일지 시스템이 매일 만드는 `STATUS.md`)의 '다음 할 일'은 참고용 요약이다. 둘이 다르면 `TODO.md`를 따르고, 현황에만 있는 할 일은 사용자에게 `TODO.md`에 추가할지 확인한다.

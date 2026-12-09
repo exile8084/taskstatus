@@ -17,6 +17,7 @@ dist/
 .team/commit-files.txt
 .team/push-pending
 .team/heavy-teams.txt
+.team/FEEDBACK.md
 
 # Auto-improve runtime lock/data & local secrets
 .dev-data/
