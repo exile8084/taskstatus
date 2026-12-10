@@ -22,7 +22,7 @@ if (args.length === 0) {
   }
 }
 let defaultModel = 'sonnet';
-let timeoutMinutes = 20;
+let timeoutMinutes = 30;
 const teamSpecs = [];
 const seenTeams = new Set();
 
@@ -137,11 +137,14 @@ function runTeam({ name, model }) {
     let settled = false;
     let timedOut = false;
 
+    const hhmm = (ms) => new Date(ms).toTimeString().slice(0, 5);
     const prompt =
       `당신은 ${name} 팀장이다. CLAUDE.md와 .claude/agents/${name}.md, ` +
       `.team/02_TASKS.md를 읽고 할당된 작업과 수정 허용 경로만 엄격히 수행하라. ` +
       `작업량이 많으면 서브 에이전트(팀원)에게 세부 파트를 분배해 병렬 처리하고, ` +
-      `완료 후 검증 결과, [TODO 후보], [커밋 초안]을 포함해 .team/reports/${name}.md에 보고서를 작성하라.`;
+      `완료 후 검증 결과, [TODO 후보], [환경 문제], [커밋 초안]을 포함해 .team/reports/${name}.md에 보고서를 작성하라. ` +
+      `시작 시각은 ${hhmm(Date.now())}이고 ${hhmm(Date.now() + timeoutMinutes * 60 * 1000)}(${timeoutMinutes}분 뒤)에 강제 종료되니, ` +
+      `그 전에 검증과 보고서 작성을 마치고 다 못 하면 남은 일을 보고서에 적어라.`;
 
     const logPath = path.join(logDir, `${name}.log`);
     const logStream = fs.createWriteStream(logPath);

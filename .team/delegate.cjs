@@ -10,6 +10,7 @@
 // .team/prompt.md
 //   ---                      optional header
 //   model: opus              sonnet (default) | opus | haiku
+//   effort: high             low | medium | high | xhigh | max, optional
 //   allowedTools: Read Edit Write Bash(npm run build)   optional, space separated
 //   ---
 //   <prompt text>
@@ -31,6 +32,7 @@ const readline = require('readline');
 const ROOT = path.resolve(__dirname, '..');
 const PROMPT = path.join(__dirname, 'prompt.md');
 const MODELS = new Set(['sonnet', 'opus', 'haiku']);
+const EFFORTS = new Set(['low', 'medium', 'high', 'xhigh', 'max']);
 const BG_WAIT_MS = 30 * 60 * 1000;   // claude -p default is 10 minutes
 const IDLE_MS = 10 * 60 * 1000;
 
@@ -39,17 +41,21 @@ if (!fs.existsSync(PROMPT)) {
   process.exit(1);
 }
 let text = fs.readFileSync(PROMPT, 'utf8').replace(/^﻿/, '');
-const opts = { model: 'sonnet', allowedTools: '' };
+const opts = { model: 'sonnet', effort: '', allowedTools: '' };
 const header = text.match(/^---\r?\n([\s\S]*?)\r?\n---\r?\n/);
 if (header) {
   for (const line of header[1].split(/\r?\n/)) {
-    const m = line.match(/^\s*(model|allowedTools)\s*:\s*(.*?)\s*$/);
+    const m = line.match(/^\s*(model|effort|allowedTools)\s*:\s*(.*?)\s*$/);
     if (m) opts[m[1]] = m[2];
   }
   text = text.slice(header[0].length);
 }
 if (!MODELS.has(opts.model)) {
   console.error(`model 값이 올바르지 않습니다: ${opts.model} (허용: sonnet, opus, haiku)`);
+  process.exit(1);
+}
+if (opts.effort && !EFFORTS.has(opts.effort)) {
+  console.error(`effort 값이 올바르지 않습니다: ${opts.effort} (허용: ${[...EFFORTS].join(', ')})`);
   process.exit(1);
 }
 if (!text.trim()) {
@@ -68,6 +74,7 @@ const log = fs.createWriteStream(path.join(__dirname, 'logs', `delegate-${stamp}
 fs.rmSync(path.join(__dirname, 'progress.md'), { force: true });
 
 const args = ['--model', opts.model, '-p', '--output-format', 'stream-json', '--verbose'];
+if (opts.effort) args.push('--effort', opts.effort);
 if (opts.allowedTools) args.push('--allowedTools', ...opts.allowedTools.split(/\s+/).filter(Boolean));
 
 const clock = () => new Date().toTimeString().slice(0, 8);
@@ -118,8 +125,10 @@ function run(cmd) {
     interrupted = `${IDLE_MS / 60000}분 동안 출력이 없어 멈춘 것으로 판단`;
     killTree(child);
   }, Math.min(30000, IDLE_MS));
-  child.stdin.end(text);   // prompt via stdin: no quoting or length problems
-  emit(`${clock()}  위임 시작 (model: ${opts.model})`);
+  const limits = `\n\n[실행 한도] 시작 시각 ${clock().slice(0, 5)}. ${IDLE_MS / 60000}분 동안 출력이 없으면 중단된다. ` +
+    `마지막 응답 뒤 백그라운드 작업은 ${BG_WAIT_MS / 60000}분까지만 기다린다.\n`;
+  child.stdin.end(text + limits);   // prompt via stdin: no quoting or length problems
+  emit(`${clock()}  위임 시작 (model: ${opts.model}${opts.effort ? `, effort: ${opts.effort}` : ''})`);
   const ceiling = (s) => {
     if (/^Background tasks still running .* stopping them/m.test(s)) {
       interrupted = `백그라운드 작업이 대기 한도 ${BG_WAIT_MS / 60000}분을 넘어 종료됨`;

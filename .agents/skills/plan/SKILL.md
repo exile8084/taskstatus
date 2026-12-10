@@ -14,15 +14,19 @@ description: 이전 작업 상태를 점검·정리한 뒤 사용자 기획을 .
        - `A) 기존 기획 보완`: `01_PLAN.md`를 수정하고 블라인드 재판정 진행. (만약 `.team/03_REVIEW.md`가 존재해 반복 반려 훅이 잠겨 있을 수 있다면, 부장 호출 전에 `.team/03_REVIEW.md` 맨 아래 단독 줄에 `[USER_RESOLVED]`와 다음 줄에 기획 보완 사유를 먼저 기록해 잠금을 해제한다.)
        - `B) 이전 작업 폐기 후 새 작업 시작`: 먼저 `git status --short`를 확인해 미커밋 소스 변경 사항이 있으면 유지·`git stash`·폐기 중 어떻게 처리할지 확인받은 뒤, `node .team/archive-cycle.cjs`로 `.team/` 임시 문서를 보관 폴더로 옮겨 초기화하고 새 기획을 작성한다.
        - `C) 취소`: 현재 진행 중인 작업 유지.
-2. 요구사항을 분석하여 `.team/01_PLAN.md`에 아래 항목을 작성하라. (작업 등급은 절대 파일에 쓰지 말 것)
+2. 요구사항을 분석하여 `.team/01_PLAN.md`에 아래 항목을 작성하라. 작은 작업이어도 항목을 모두 채운다. (작업 등급은 절대 파일에 쓰지 말 것)
    - 목표 및 기능 명세 (요청 범위 명확히 한정)
+   - 배경·이유: 왜 필요한 작업이고 무엇을 지키려는지 (규모나 난이도를 짐작하는 문장은 쓰지 않는다)
    - 환경·기술 제약 조건 (세션 시작 때 받은 작업일지 현황의 '미해결·미검증', '주의사항' 중 이번 작업과 관련된 것 포함)
    - 최종 완료 기준 (Definition of Done) 및 필수 검증 명령어
-3. 채팅창에 `[대표 내부 판정: Light/Medium/Heavy]`와 2줄 근거를 기록하라.
-4. 부장의 블라인드 판정을 받아라. `.team/prompt.md`에 아래 내용을 쓰고 `node .team/delegate.cjs`를 실행한다.
+3. 채팅창에 `[대표 내부 판정: Feather/Light/Medium/Heavy]`와 2줄 근거를 기록하라. 판정하기 전에 `.agents/reference/grade-criteria.md`를 읽는다.
+4. `Feather`면 부장 판정을 생략하고, 사용자 입력을 기다리지 말고 이어서 `/check-grade` 절차를 실행한다. 계획 승인이나 "이대로 진행할까요?"는 묻지 않는다.
+   - 예외: 사용자의 요구 설명이 애매해(예: 앞부분과 뒷부분이 서로 모순, 대상이나 원하는 결과가 두 가지로 읽힘) 해석에 따라 구현이 달라지는데 `Feather`로 판단되면, 실행하지 말고 갈리는 지점을 짚어 사용자에게 묻는다. 답을 `.team/01_PLAN.md`에 반영해 다시 판정한 뒤 4번을 따른다.
+
+   그 외 등급은 `.team/prompt.md`에 아래 내용을 쓰고 `node .team/delegate.cjs`를 실행해 부장의 블라인드 판정을 받은 뒤, `/check-grade`를 안내하고 멈춘다.
    ```
    ---
    model: opus
    ---
-   CLAUDE.md를 읽고 .team/01_PLAN.md와 현재 코드를 분석해 .team/02_ASSESSMENT.md를 작성하라.
+   CLAUDE.md와 .agents/reference/grade-criteria.md를 읽고 .team/01_PLAN.md와 현재 코드를 분석해 .team/02_ASSESSMENT.md를 작성하라.
    ```
